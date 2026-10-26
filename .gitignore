@@ -85,3 +85,6 @@ cypress/downloads
 
 # Slack chat exports (sensitive, peer feedback input)
 tmp/
+
+# Local journal teammate mappings
+config/journal-teammates.local.json

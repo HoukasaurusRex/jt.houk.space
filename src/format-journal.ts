@@ -1,148 +1,127 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import { pathToFileURL } from 'url'
 import { loadTemplate } from './templates/loader.ts'
 import { JOURNAL_TAGS } from './tags.ts'
-import { complete } from './ai-provider.ts'
+import {
+  formatAndPublish,
+  parseFormatArguments,
+  parseTaskUpdates,
+  type GeneratedJournal,
+} from './format-journal-core.ts'
 
 const JOURNAL_DIR = path.join(process.cwd(), 'content', 'journal')
 
-const findDrafts = (): string[] =>
-  fs.readdirSync(JOURNAL_DIR)
-    .filter((f) => f.endsWith('.draft.md'))
-    .sort()
-    .map((f) => path.join(JOURNAL_DIR, f))
-
-const loadContext = (draftDate: string): string[] => {
-  const finished = fs.readdirSync(JOURNAL_DIR)
-    .filter((f) => f.endsWith('.md') && !f.endsWith('.draft.md'))
-    .sort()
-    .reverse()
-
-  const contextFiles = finished
-    .filter((f) => f.replace('.md', '') < draftDate)
-    .slice(0, 2)
-
-  return contextFiles.map((f) =>
-    fs.readFileSync(path.join(JOURNAL_DIR, f), 'utf-8'),
-  )
-}
-
-const parseFrontmatter = (raw: string): { frontmatter: string; body: string } => {
-  const match = raw.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/)
-  if (!match) return { frontmatter: '', body: raw }
-  return { frontmatter: match[1], body: match[2].trim() }
-}
-
-const patchFrontmatter = (
-  rawFrontmatter: string,
-  tags: string[],
-  summary: string,
-): string => {
-  const tagYaml = tags.map((t) => `  - "${t}"`).join('\n')
-  let patched = rawFrontmatter.replace(
-    /tags:\n(?:\s+-\s*"[^"]*"\n?)*/,
-    `tags:\n${tagYaml}\n`,
-  )
-  patched = patched.replace(
-    /summary:\s*"[^"]*"/,
-    `summary: "${summary.replace(/"/g, '\\"')}"`,
-  )
-  return patched
-}
-
-const formatDraft = async (
-  draftBody: string,
-  contextEntries: string[],
-): Promise<{ tags: string[]; summary: string; body: string } | null> => {
-  const contextBlock = contextEntries.length
-    ? `PREVIOUS ENTRIES (for context on ongoing projects and writing style):\n\n${contextEntries.map((e) => `---\n${e}\n---`).join('\n\n')}\n\n`
+const generate = async (draftBody: string, contextEntries: string[]): Promise<GeneratedJournal> => {
+  const system = await loadTemplate('format-journal.system.md', { knownTags: JOURNAL_TAGS.join(', ') })
+  // Keep the provider import lazy so importing this module in tests never initializes a client.
+  const { complete } = await import('./ai-provider.ts')
+  const context = contextEntries.length
+    ? `PREVIOUS ENTRIES (style only; not current facts):\n\n${contextEntries.map((entry) => `---\n${entry}\n---`).join('\n\n')}\n\n`
     : ''
-
-  const system = await loadTemplate('format-journal.system.md', {
-    knownTags: JOURNAL_TAGS.join(', '),
-  })
-
-  const text = await complete({
+  const response = await complete({
     system,
-    messages: [
-      {
-        role: 'user',
-        content: `${contextBlock}DRAFT TO FORMAT:\n\n${draftBody}`,
-      },
-    ],
+    messages: [{ role: 'user', content: `${context}DRAFT TO FORMAT:\n\n${draftBody}` }],
     maxTokens: 2048,
     timeout: 60_000,
   })
-
-  const tagsMatch = text.match(/^TAGS:\s*(.+)$/m)
-  const summaryMatch = text.match(/^SUMMARY:\s*(.+)$/m)
-
-  const summaryLineEnd = text.indexOf('\n', text.indexOf('SUMMARY:'))
-  const body = summaryLineEnd > -1 ? text.slice(summaryLineEnd).trim() + '\n' : ''
-
-  const tags = tagsMatch
-    ? tagsMatch[1].split(',').map((t: string) => t.trim())
-    : []
-  const summary = summaryMatch ? summaryMatch[1].trim() : ''
-
-  return { tags, summary, body }
+  const tags = response.match(/^TAGS:\s*(.*)$/m)?.[1]
+  const summary = response.match(/^SUMMARY:\s*(.*)$/m)?.[1]
+  const summaryPosition = response.indexOf('SUMMARY:')
+  const bodyStart = summaryPosition < 0 ? -1 : response.indexOf('\n', summaryPosition)
+  if (tags === undefined || summary === undefined || bodyStart < 0) {
+    throw new Error('AI response did not contain TAGS, SUMMARY, and body sections.')
+  }
+  return {
+    tags: tags.split(',').map((tag) => tag.trim()).filter(Boolean),
+    summary: summary.trim(),
+    body: response.slice(bodyStart + 1).trim(),
+  }
 }
 
-const processDraft = async (draftPath: string) => {
-  const raw = fs.readFileSync(draftPath, 'utf-8')
-  const { frontmatter, body } = parseFrontmatter(raw)
-  const draftDate = path.basename(draftPath).replace('.draft.md', '')
-
-  if (!frontmatter) {
-    console.warn(`  Skipped ${path.basename(draftPath)} (malformed frontmatter)`)
-    return
-  }
-
-  const contextEntries = loadContext(draftDate)
-
-  console.log(`Formatting ${path.basename(draftPath)}...`)
-
+export const runFormatter = async (
+  args = process.argv.slice(2),
+  journalDir = JOURNAL_DIR,
+  generateEntry = generate,
+): Promise<boolean> => {
+  let parsed
   try {
-    const result = await formatDraft(body, contextEntries)
-
-    if (!result || !result.body) {
-      console.warn('  Skipped (empty API response)')
-      return
-    }
-
-    const newFrontmatter = patchFrontmatter(frontmatter, result.tags, result.summary)
-    const fm = newFrontmatter.endsWith('\n') ? newFrontmatter : newFrontmatter + '\n'
-    const output = `---\n${fm}---\n\n${result.body}`
-
-    fs.writeFileSync(draftPath, output, 'utf-8')
-
-    const finalPath = draftPath.replace('.draft.md', '.md')
-    fs.renameSync(draftPath, finalPath)
-    console.log(`  -> ${path.basename(finalPath)}`)
-  } catch (err) {
-    console.warn(`  Skipped (${err instanceof Error ? err.message : 'unknown error'})`)
-  }
-}
-
-const formatJournals = async () => {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    console.error('ANTHROPIC_API_KEY is required. Set it in .env.defaults or environment.')
-    process.exit(1)
+    parsed = parseFormatArguments(args)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Invalid arguments.')
+    return false
   }
 
-  const drafts = findDrafts()
-  if (drafts.length === 0) {
+  let updates
+  try {
+    updates = parsed.taskUpdatesPath
+      ? parseTaskUpdates(fs.readFileSync(path.resolve(parsed.taskUpdatesPath), 'utf8'), parsed.date!)
+      : undefined
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Invalid task updates.')
+    return false
+  }
+
+  let drafts: string[]
+  try {
+    drafts = parsed.date
+      ? [findDraftIn(journalDir, parsed.date)]
+      : findDraftsIn(journalDir)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Unable to find draft.')
+    return false
+  }
+  if (!drafts.length) {
     console.log('No draft journal entries found.')
-    return
+    return true
+  }
+  if (!process.env.ANTHROPIC_API_KEY && generateEntry === generate) {
+    console.error('ANTHROPIC_API_KEY is required. Set it in .env.defaults or environment.')
+    return false
   }
 
-  console.log(`Found ${drafts.length} draft(s) to format.\n`)
-
-  for (const draft of drafts) {
-    await processDraft(draft)
+  let succeeded = true
+  for (const draftPath of drafts) {
+    const date = path.basename(draftPath).replace('.draft.md', '')
+    try {
+      const contextEntries = loadContextIn(journalDir, date)
+      await formatAndPublish({ draftPath, date, updates, contextEntries, generate: generateEntry })
+      console.log(`  -> ${path.basename(draftPath).replace('.draft.md', '.md')}`)
+    } catch (error) {
+      console.error(`  Skipped (${error instanceof Error ? error.message : 'unknown error'})`)
+      succeeded = false
+    }
   }
-
-  console.log('\nDone. Review changes with: git diff content/journal/')
+  return succeeded
 }
 
-formatJournals()
+const findDraftsIn = (journalDir: string): string[] => fs.readdirSync(journalDir)
+  .filter((file) => file.endsWith('.draft.md'))
+  .sort()
+  .map((file) => path.join(journalDir, file))
+
+const findDraftIn = (journalDir: string, date: string): string => {
+  const draftPath = path.join(journalDir, `${date}.draft.md`)
+  if (!fs.existsSync(draftPath) || !fs.statSync(draftPath).isFile()) {
+    throw new Error(`Draft not found: ${draftPath}`)
+  }
+  return draftPath
+}
+
+const loadContextIn = (journalDir: string, date: string): string[] => fs.readdirSync(journalDir)
+  .filter((file) => file.endsWith('.md') && !file.endsWith('.draft.md'))
+  .filter((file) => file.replace('.md', '') < date)
+  .sort()
+  .reverse()
+  .slice(0, 2)
+  .map((file) => fs.readFileSync(path.join(journalDir, file), 'utf8'))
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+if (isMain) {
+  runFormatter().then((succeeded) => {
+    if (!succeeded) process.exitCode = 1
+  }).catch((error) => {
+    console.error(error instanceof Error ? error.message : 'Formatter failed.')
+    process.exitCode = 1
+  })
+}

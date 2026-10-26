@@ -1,5 +1,6 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
+import { journalDate } from './journal-date.ts'
 
 const CONTENT_DIR = path.join(process.cwd(), 'content')
 
@@ -15,9 +16,14 @@ export const slugify = (text: string): string =>
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
 
-export const buildJournalEntry = (isoDate: string, longDate: string): EntryResult => ({
-  dir: path.join(CONTENT_DIR, 'journal'),
-  fileName: `${isoDate.split('T')[0]}.draft.md`,
+export const buildJournalEntry = (
+  isoDate: string,
+  longDate: string,
+  calendarDate = journalDate(new Date(isoDate)),
+  journalDir = path.join(CONTENT_DIR, 'journal'),
+): EntryResult => ({
+  dir: journalDir,
+  fileName: `${calendarDate}.draft.md`,
   content: `---
 title: "${longDate}"
 created_at: "${isoDate}"
@@ -85,17 +91,21 @@ technologies:
  * Ensures today's journal draft exists. Creates it if missing.
  * Returns the absolute path to the draft file.
  */
-export const ensureJournalEntry = async (): Promise<string> => {
-  const today = new Date()
+export const ensureJournalEntry = async (
+  today = new Date(),
+  journalDir = path.join(CONTENT_DIR, 'journal'),
+): Promise<string> => {
   const isoDate = today.toISOString()
+  const calendarDate = journalDate(today)
   const longDate = new Intl.DateTimeFormat('en-US', {
     weekday: 'long',
     year: 'numeric',
     month: 'long',
     day: 'numeric',
+    timeZone: 'America/Toronto',
   }).format(today)
 
-  const { dir, fileName, content } = buildJournalEntry(isoDate, longDate)
+  const { dir, fileName, content } = buildJournalEntry(isoDate, longDate, calendarDate, journalDir)
   const filePath = path.join(dir, fileName)
 
   try {

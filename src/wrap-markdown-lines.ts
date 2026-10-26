@@ -1,5 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import { pathToFileURL } from 'url'
 
 const MAX_LINE_LENGTH = 150
 const PUNCTUATION_WINDOW = 30
@@ -69,14 +70,14 @@ function wrapLine(line: string): string[] {
   return results
 }
 
-function processFile(filePath: string): boolean {
-  const content = fs.readFileSync(filePath, 'utf-8')
+export function wrapMarkdownContent(content: string): { content: string; modified: boolean } {
   const lines = content.split('\n')
   const output: string[] = []
   let modified = false
   let inFrontmatter = false
   let frontmatterCount = 0
   let inCodeBlock = false
+  let inNestedListItem = false
 
   for (const line of lines) {
     // Track frontmatter (between --- delimiters at start of file)
@@ -95,11 +96,20 @@ function processFile(filePath: string): boolean {
       continue
     }
 
+    if (/^\s+[-*+]\s+/.test(line)) inNestedListItem = true
+    else if (!line.trim() || !/^\s+/.test(line)) inNestedListItem = false
+    if (inNestedListItem && /^\s+/.test(line)) {
+      output.push(line)
+      continue
+    }
+
     // Skip: frontmatter, code blocks, tables, short lines
     if (
       inFrontmatter ||
       inCodeBlock ||
       line.trimStart().startsWith('|') ||
+      /^\s*[-*+]\s+\[[ xX]\]\s+/.test(line) ||
+      /^\s+[-*+]\s+/.test(line) ||
       line.length <= MAX_LINE_LENGTH
     ) {
       output.push(line)
@@ -118,22 +128,68 @@ function processFile(filePath: string): boolean {
     output.push(...wrapped)
   }
 
-  if (modified) {
-    fs.writeFileSync(filePath, output.join('\n'), 'utf-8')
-  }
-  return modified
+  return { content: output.join('\n'), modified }
 }
 
-const files = findMarkdownFiles(CONTENT_DIR)
-let count = 0
-for (const file of files) {
-  if (processFile(file)) {
-    count++
-    console.log(`Wrapped: ${path.relative(CONTENT_DIR, file)}`)
+function processFile(filePath: string): boolean {
+  const result = wrapMarkdownContent(fs.readFileSync(filePath, 'utf-8'))
+  if (result.modified) fs.writeFileSync(filePath, result.content, 'utf-8')
+  return result.modified
+}
+
+const resolveFiles = (): string[] => {
+  const args = process.argv.slice(2)
+  if (args.length === 0) return findMarkdownFiles(CONTENT_DIR)
+  if (args.length !== 1) throw new Error('Expected zero arguments or one relative Markdown path.')
+
+  const requested = args[0]
+  if (
+    path.isAbsolute(requested) ||
+    path.win32.isAbsolute(requested) ||
+    requested.split(/[\\/]/).includes('..') ||
+    !requested.endsWith('.md')
+  ) {
+    throw new Error('The path must be one relative Markdown path under content/.')
   }
+
+  const contentRoot = fs.realpathSync(CONTENT_DIR)
+  const filePath = path.resolve(contentRoot, requested)
+  const relative = path.relative(contentRoot, filePath)
+  if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error('The path must stay under content/.')
+  }
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    throw new Error(`Markdown file not found: ${requested}`)
+  }
+
+  const realFilePath = fs.realpathSync(filePath)
+  const realRelative = path.relative(contentRoot, realFilePath)
+  if (realRelative === '..' || realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) {
+    throw new Error('The path must stay under content/.')
+  }
+
+  return [realFilePath]
 }
-if (count > 0) {
-  console.log(`\n${count} file(s) modified`)
-} else {
-  console.log('All lines within limit')
+
+export const runMarkdownWrapper = (): number => {
+  let files: string[]
+  try {
+    files = resolveFiles()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Invalid Markdown path.')
+    return 1
+  }
+  let count = 0
+  for (const file of files) {
+    if (processFile(file)) {
+      count++
+      console.log(`Wrapped: ${path.relative(CONTENT_DIR, file)}`)
+    }
+  }
+  if (count > 0) console.log(`\n${count} file(s) modified`)
+  else console.log('All lines within limit')
+  return 0
 }
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+if (isMain) process.exitCode = runMarkdownWrapper()
