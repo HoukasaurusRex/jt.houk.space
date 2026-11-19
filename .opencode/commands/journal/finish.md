@@ -2,173 +2,95 @@
 description: Stage, review, and explicitly approve publication of a journal entry
 ---
 
-Finish a journal through separate evidence, decision, staging, review, and
-publication gates. Never infer task status. Do not use the legacy immediate
-`yarn format-journal` formatter or any alternate path to bypass these gates.
+Finish a journal through independent evidence, task-decision, generation,
+candidate-review, and publication approvals. Never infer task status or priority.
+Do not use `yarn format-journal` or another path to bypass these gates.
+First read `.opencode/journal/task-updates.md`, the shared task selection,
+evidence, activity/context/status, repo, and optional Jira-action workflow also
+used by `/journal/update`. Follow it rather than duplicating task-update rules.
 
-## Select the source and gather evidence
-
-1. Determine the intended date. Unless the user names another date, use today's
-   Toronto calendar date. Run `journal:prepare` first from the active checkout:
-
-   ```sh
-   yarn --cwd <active-checkout> journal:prepare [--date YYYY-MM-DD]
-   ```
-
-   Include `--date` only when the user requested a specific date. Read
-   `selection.selectedDate`, `selection.fallbackReason`, and `source.file` from
-   its JSON. If preparation fails, returns no draft, or `source.file` does not
-   end in `.draft.md`, stop: do not run a brief against a published fallback and
-   do not stage. If it selected an earlier draft because today's draft is
-   missing, disclose that fallback date before continuing. `journal:prepare`
-   is local CLI evidence, not MCP evidence; if a relevant read-only MCP route is
-   genuinely available, supplement only the needed source once and label its
-   provenance. Do not perform broad resource discovery, invoke subagents, or
-   read Slack. No compliant Slack reducer is available, so skip Slack rather
-   than passing raw content to any agent/model or writing it to files.
-
-2. Only after preparation identifies a draft, run the brief for that exact
-   selected date (never omit `--date` here):
-
-   ```sh
-   yarn --cwd <active-checkout> journal:brief --date PREPARED_DATE
-   ```
-
-   Verify the brief reports `source.date` equal to `PREPARED_DATE` and
-   `source.label` as `requested journal draft`. If it reports a published
-   journal or another date, stop; do not finish from that result. Use
-   `PREPARED_DATE` consistently for all later task-update sidecar contents,
-   `journal:stage`, and publication review. The brief reports checkbox facts
-   from that draft; prepare may report current GitHub/Jira CLI observations.
-   Current status is not proof of status on the historical journal date. An
-   unverified route or missing observation is unknown, not evidence of no
-   activity or completion. Never infer priority; pass `--priority-task ID` only
-   when the user explicitly selected that task.
-
-3. Inspect the selected draft's relevant task lines and source diff. A task's
-   checkbox is its stable outcome and status; indented, non-checkbox child
-   bullets are progress updates, optionally dated. Keep an outcome open until
-   it is achieved. A checked action remains completed even if its note mentions
-   a next review; a distinct follow-up checkbox requires explicit user approval
-   and must not be synthesized from prose. If any completion, text update,
-   progress note, addition, or reconciliation is unclear, ask one consolidated
-   question listing the exact task IDs and decision needed. Do not edit the
-   draft to record task decisions. The formatter's task-update sidecar is the
-   only mechanism for approved task changes. Task status is derived only from
-   the task checkbox state after applying an approved sidecar; do not infer it
-   from prose, external evidence, or other metadata. Finish writes canonical
-   `tasks` frontmatter for all tasks, with stable ID, section, outcome text,
-   links, explicit `open` or `completed` status, and optional
-   `updates: [{text, date?}]` progress notes. Include a date only when it was
-   explicitly present in the note. Preserve parsed metadata and body notes;
-   generated prose must distinguish an action already done from what remains
-   pending. The body remains prose-only; task metadata belongs in frontmatter,
-   not a generated checklist. Read legacy `open_tasks` as open for compatibility
-   when canonical `tasks` is absent. If both fields exist, `tasks` is
-   authoritative. Write `tasks` only going forward; do not automatically
-   migrate historical entries or imply that published entries were migrated.
-
-   If the user requests a Jira status mutation, stop and handle it as a separate
-   operation: provide the exact proposed transition, use a supported MCP
-   mutation route only after explicit confirmation, then immediately re-read
-   and report the result. The local journal scripts never mutate Jira.
-
-## Approve task updates and stage once
-
-1. For approved checkbox/status, outcome-text, progress-note, or new-task
-    decisions, prepare the exact JSON sidecar contents for `PREPARED_DATE`.
-    Include only explicitly user-approved decisions; additions must have an
-    explicit approval, a safe unique stable ID, and a section that already
-    exists. Never infer a new task from prose or model synthesis. Show the
-    complete JSON and ask for explicit approval of those exact contents. After
-    approval, create only that file using the patch tool under the ignored
-    `.cache/journal/` directory; do not edit the journal draft to implement
-    finish decisions. Use the format:
-
-   ```json
-   {
-      "date": "YYYY-MM-DD",
-      "updates": [
-        {
-          "id": "ci-fixes-2026-04-12",
-          "completed": true,
-          "updates": [
-            { "text": "Resolved CI issues.", "date": "2026-04-12" }
-          ]
-        }
-      ],
-      "additions": [
-        {
-          "id": "review-ci-fixes-2026-04-12",
-          "section": "Projects",
-          "text": "Review the CI fixes",
-          "completed": false
-        }
-      ]
-    }
-    ```
-
-    This example records an explicitly approved completion and dated progress
-    note, plus a separate explicitly approved open review task. The note's date
-    is present only because it was explicitly stated. The top-level `updates`
-    array is required even when there are only additions. Per-task `updates`,
-    when supplied, replace that task's progress list; use `[]` only when the
-    user explicitly approved clearing it. Omit a date unless explicitly
-    present in the approved note. Each task update requires `id` and
-    `completed`; `text` is an optional approved outcome-text replacement, and
-    `updates` is an optional replacement progress list of `{text, date?}` notes.
-    Each addition requires `id`, `section`, `text`, and `completed`; its
-    `updates` list and `ticket`, `jira_url`, `pr_url`, and `pr_author` metadata
-    are optional. Include only supplied, approved metadata; do not infer links,
-    IDs, or task additions from prose. If no task changes or additions were
-    approved, do not create an empty sidecar.
-
-2. Ask for separate explicit approval to make one AI generation attempt. Only
-    after that approval, run `yarn journal:stage --date PREPARED_DATE`, adding
-   `--task-updates .cache/journal/FILE.json` only for the approved sidecar.
-   This command reads `.env` for runtime credentials; never print, inspect, or
-   expose secrets. It makes at most one model call (SDK retries disabled),
-   stages only in ignored `.cache/journal/`, and does not publish. Do not include
-   full previous journal entries or raw Slack content in the model input.
-
-3. Report the actual stdout: candidate ID, candidate SHA-256 approval hash,
-   cache/model-call status, destination, and the complete staged prose (or
-   candidate diff where practical). Review against source facts, task decisions,
-   and validation limitations; do not claim heuristic checks prove semantic
-    correctness. Verify the prose distinguishes what action is done from what
-    remains pending, and does not turn a progress note into an unapproved task.
-    Ask the user to approve publication of this exact candidate.
-   The hash binds bytes; it is not evidence of human consent. Do not publish
-   without a separate explicit approval.
-
-   Do not automatically retry a failed generation with the same exact inputs.
-   Stop, report the failure, and ask what input/remediation the user wants. If
-   inputs change, show the changed facts and obtain authorization for a new
-   generation attempt. Do not switch to `yarn format-journal` or another
-   formatter to get around a failure.
-
-## Publish only the approved bytes
-
-1. After explicit approval of the displayed candidate, use exactly its values:
-
-   ```sh
-   yarn journal:publish --candidate CANDIDATE_ID --approve-hash SHA256
-   ```
-
-   Publication makes no model/network call. It verifies the staged candidate,
-   source draft, approved task-update file, prompt/configuration fingerprint,
-   and absent destination before writing the approved bytes. If any guard
-   fails, stop and report the error; do not retry with different flags or a
-   legacy formatter. The publish tool may remove the unchanged source draft.
-
-2. Verify and report the result using scoped Git status/diff for the selected
-   journal paths. Account for an untracked published file: ordinary `git diff`
-   omits untracked files, so inspect the file or use
-   `git diff --no-index -- /dev/null content/journal/DATE.md` (its exit status
-   of 1 means a difference was found). Do not stage, commit, or delete anything.
-   A brief is optional afterward and read-only. Do not assume usage savings or
-   other metrics not printed by the tools.
-
-Candidate artifacts and manifests in `.cache/journal/` are ignored and are not
-automatically cleaned up. Never delete cache entries as part of this command;
-if cleanup is requested, inspect the exact paths and get separate approval.
+1. Select the intended date (today in Toronto unless the user requested one).
+   From the active checkout, run `yarn --cwd <active-checkout> journal:prepare
+   --view decision [--date YYYY-MM-DD]` first; include `--date` only when
+   requested. Read its selected date, fallback reason, draft file, and source
+   SHA-256. Stop if preparation fails, selects no draft, or its source file is
+   not a `.draft.md`. Disclose an earlier draft fallback. This is local CLI
+   evidence; reuse it for the shared workflow's scoped suggestions. Do not read
+   Slack, inspect broad session context, use a session MCP route, or use subagents.
+2. Then run `yarn --cwd <active-checkout> journal:brief --date PREPARED_DATE
+   --format json --view decision`. Verify requested-draft label, date, and source
+   SHA-256 match preparation. On mismatch or source change, stop and re-evidence
+   the exact local source; never silently resynthesize. Use compact task facts
+   once; inspect scoped source lines/diff only for truncation, conflict, or
+   missing evidence. External observations are separate from historical checkbox
+   status. Unknown is not evidence of no activity or completion. A composite
+    `open` source status does not prove every subaction is unfinished.
+   Before ordinary task updates, run the shared workflow's **Finish deferral
+   gate**. Offer open tasks under `On Hold` as suggestions only; a heading never
+   changes status. Explicit selection and separate approval of the complete
+   `journal:backlog` draft/backlog move preview are required. No separate backlog
+   slash command is needed. A decline leaves the draft and evidence unchanged.
+   After an approved move, re-run
+   `yarn --cwd <active-checkout> journal:prepare --view decision --date PREPARED_DATE`
+   and `yarn --cwd <active-checkout> journal:brief --date PREPARED_DATE --format json --view decision`.
+   Verify the same exact draft/date and matching new source SHA-256, replace the
+   pre-move hash, and only then proceed to task decisions and generation. Never
+   reuse a pre-deferral hash, sidecar approval, or candidate approval after a move.
+3. Use the shared workflow's multi-select for any tasks, including completed
+   tasks, or the explicit "Review all open tasks" choice. Resolve the selected
+   tasks one at a time before generation; no task selection changes status.
+   Collect accepted per-task answers into one proposed sidecar. Task status
+   comes only from the source checkbox after applying an approved sidecar,
+   never prose or external status. Unselected tasks remain unchanged.
+   Per-task
+   `updates` replaces the entire progress-note list: preserve existing notes and
+   their explicit dates in order, then append only approved new notes. Never
+   infer note dates or silently clear history; inspect scoped source notes when
+   compact evidence omits them. Omit unchanged task directives and do not create
+   a sidecar when every task is unchanged. Individual answers do not authorize
+   file creation or generation.
+   Before creating it, show its complete JSON and obtain approval of those exact
+   contents. Then create only that file under ignored `.cache/journal/` using
+   the patch tool. Follow the exact schema and safeguards in the README's
+   **Journal finish reference**, including context/next-action fields; do not
+   edit the draft to record task-update decisions. The separately approved
+   deferral gate is the only pre-generation draft-move exception; it requires
+   fresh evidence afterward. Do not create an empty
+   sidecar. Optional Jira comments/transitions follow only the shared workflow's
+   separate exact-tool-call approval and immediate re-read gates. They do not
+   authorize a local write or generation, and local journal scripts never
+   mutate Jira. Do not call `journal:add` inside finish: preserve the verified
+   source and pass accepted decisions through the approved sidecar instead.
+4. Ask separately for approval to make one AI generation attempt. Only then run
+   `yarn --cwd <active-checkout> journal:stage --date PREPARED_DATE
+   --expect-source-hash SOURCE_SHA256 --view decision` and add
+   `--task-updates .cache/journal/FILE.json` only for the approved sidecar. It
+   reads `.env` for credentials (never print/expose them), makes at most one
+   model call with retries disabled, and writes only ignored cache artifacts.
+   Do not pass full prior entries or raw Slack content. Never auto-retry failed
+   exact inputs; stop and ask about remediation or changed-input authorization.
+5. Present the decision output's candidate ID/hash, source hash, destination,
+   sidecar hash (if any), cache/model-call counts, summary, full prose, and
+   relevant task facts once. Check against evidence; confirm prose distinguishes
+   done from pending and progress is not turned into a task. Describe activity
+   from this day, context as background, and explicit next actions as pending;
+   do not turn carried context into a new accomplishment. Body stays prose-only.
+   Verify explicit `repo`, repository mentions, and all other task metadata
+   against the shared workflow and approved sidecar. Updates accept a short
+   name or owner/name, or `repo: null` to clear it; omission preserves it.
+   Do not repeat full output or reread it unnecessarily. A summary-only revision
+   is model-free: show just its exact diff and new identity/hash, reuse unchanged
+   prose/evidence, and request fresh publication approval. Otherwise ask
+   separately for publication approval of the reviewed candidate/hash. A hash
+   binds bytes, not consent; heuristic checks do not prove semantic correctness.
+6. Only after approval of that exact candidate, publish using its exact values:
+   `yarn --cwd <active-checkout> journal:publish --candidate CANDIDATE_ID
+   --approve-hash SHA256`. Publication makes no model/network call and verifies
+   candidate, source, sidecar, configuration, and absent destination. On any
+   guard failure, stop; do not retry with different flags or a legacy formatter.
+   The unchanged source draft may be removed by successful publication.
+7. Verify/report using scoped journal-path status and diff. Ordinary `git diff`
+   omits untracked files; inspect one or use `git diff --no-index -- /dev/null
+   content/journal/DATE.md` (exit 1 means a difference). Do not stage, commit,
+   clean cache artifacts, or infer metrics. Cache artifacts remain ignored; any
+   requested cleanup requires exact-path inspection and separate approval.

@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "task": {
+        "id": "task-20261112-ec35637636cb",
+        "section": "Projects",
+        "text": "LRX-41111: Pilot Transifex push + dashboard verification (rollout gate)",
+        "status": "on-hold",
+        "ticket": "LRX-41111",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-41111",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-16",
+        "file": "content/journal/2026-11-16.draft.md"
+      }
+    },
+    {
+      "task": {
+        "id": "task-20261112-185a3e39e0d6",
+        "section": "Projects",
+        "text": "LRX-39139: [Monocle] Implement key naming enforcement and duplicate detection",
+        "status": "on-hold",
+        "ticket": "LRX-39139",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-39139",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-16",
+        "file": "content/journal/2026-11-16.draft.md"
+      }
+    },
+    {
+      "task": {
+        "id": "task-20261116-8ec1bab66e6a",
+        "section": "Projects",
+        "text": "LRX-36444: RESEARCH - Sales created as pending without attributes",
+        "status": "on-hold",
+        "ticket": "LRX-36444",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-36444",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-16",
+        "file": "content/journal/2026-11-16.draft.md"
+      }
+    },
+    {
+      "task": {
+        "id": "task-20261116-bf2f15816393",
+        "section": "Projects",
+        "text": "LRX-39140: [Vend] Implement _key adoption (assets/scripts React strings)",
+        "status": "on-hold",
+        "ticket": "LRX-39140",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-39140",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-16",
+        "file": "content/journal/2026-11-16.draft.md"
+      }
+    },
+    {
+      "task": {
+        "id": "task-20261116-f25ec64dfad7",
+        "section": "Projects",
+        "text": "LRX-39141: [WebRegister] Implement _key adoption",
+        "status": "on-hold",
+        "ticket": "LRX-39141",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-39141",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-16",
+        "file": "content/journal/2026-11-16.draft.md"
+      }
+    },
+    {
+      "task": {
+        "id": "task-20261119-rilmur",
+        "section": "Projects",
+        "text": "LRX-38120: Cash movements report errors when note filter contains an apostrophe (or other BigQuery SEARCH reserved chars)",
+        "status": "on-hold",
+        "ticket": "LRX-38120",
+        "jira_url": "https://lightspeedhq.atlassian.net/browse/LRX-38120",
+        "updates": []
+      },
+      "source": {
+        "date": "2026-11-19",
+        "file": "content/journal/2026-11-19.draft.md"
+      }
+    }
+  ],
+  "history": []
+}

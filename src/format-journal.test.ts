@@ -22,6 +22,7 @@ import { runFormatterAndWrap, wrapperPlan } from './format-journal-and-wrap.ts'
 import { wrapMarkdownContent } from './wrap-markdown-lines.ts'
 import {
   mergeTaskProgressUpdates,
+  parseTaskRepo,
   readTaskMetadata,
   taskProgressLines,
 } from './journal-tasks.ts'
@@ -164,6 +165,116 @@ test('progress helpers preserve source order, exact date/text identity, and ledg
     '    status: "open"', '    updates: [{"text":"Inline note","date":"2026-10-20"}]',
   ].join('\n'), date)
   assert.deepEqual(inline.get('inline-id')?.updates, [{ text: 'Inline note', date }])
+})
+
+test('inline progress updates do not skip the following task header', () => {
+  for (const updates of ['[]', '[{"text":"Recorded activity"}]']) {
+    const metadata = readTaskMetadata([
+      'tasks:', '  - section: "Projects"', '    text: "First task"',
+      '    id: "first-task"', '    status: "completed"', `    updates: ${updates}`,
+      '  - section: "Projects"', '    text: "Second task"',
+      '    id: "second-task"', '    status: "open"',
+    ].join('\n'), date)
+    assert.equal(metadata.size, 2)
+    assert.deepEqual(metadata.get('first-task')?.updates, JSON.parse(updates))
+    assert.equal(metadata.get('second-task')?.text, 'Second task')
+    assert.equal(metadata.get('second-task')?.status, 'open')
+  }
+})
+
+test('task context, next actions, and follow-up links round-trip; source updates survive and clears omit fields', () => {
+  const raw = `---\ntitle: "Metadata"\ntasks:\n  - section: "Projects"\n    text: "Complete deployment"\n    id: "deploy"\n    status: "completed"\n    context: "Release is awaiting approval"\n    next_action:\n      text: "Request release approval"\n      section: "Operations"\n      context: "After final verification"\n    follow_up_of: "release"\n    updates:\n      - text: "Historical activity"\n        date: "2026-10-19"\n---\n\n## Projects\n- [x] Complete deployment <!-- task-id: deploy -->\n`
+  const metadata = readTaskMetadata(raw.split('---')[1], date).get('deploy')
+  assert.deepEqual(metadata?.next_action, {
+    text: 'Request release approval', section: 'Operations', context: 'After final verification',
+  })
+  assert.equal(metadata?.context, 'Release is awaiting approval')
+  assert.equal(metadata?.follow_up_of, 'release')
+  const sourcePrepared = prepareJournal(raw, date)
+  assert.match(sourcePrepared.generationInput, /2026-10-19: Historical activity/)
+  assert.match(sourcePrepared.generationInput, /Background\/current context \(not activity\): Release is awaiting approval/)
+  assert.match(sourcePrepared.generationInput, /Pending next action \(not completed\): Request release approval/)
+  assert.match(sourcePrepared.generationInput, /Follow-up of task: release/)
+  const prepared = prepareJournal(raw, date, parseTaskUpdates(JSON.stringify({ date, updates: [
+    { id: 'deploy', completed: true, context: null, next_action: null },
+  ] }), date))
+  assert.deepEqual(prepared.tasks[0].updates, [{ text: 'Historical activity', date: '2026-10-19' }], 'metadata-only notes from this draft survive')
+  assert.match(prepared.generationInput, /2026-10-19: Historical activity/)
+  const candidate = renderJournalCandidate(prepared, {
+    tags: [], summary: 'Completed deployment.', body: '## Projects\nI completed the deployment.',
+  })
+  const saved = readTaskMetadata(candidate.match(/^---\n([\s\S]*?)\n---/)![1], date).get('deploy')
+  assert.equal(saved?.context, undefined)
+  assert.equal(saved?.next_action, undefined)
+  assert.equal(saved?.follow_up_of, 'release')
+  assert.deepEqual(saved?.updates, [{ text: 'Historical activity', date: '2026-10-19' }])
+
+  const addition = parseTaskUpdates(JSON.stringify({ date, updates: [], additions: [{
+    id: 'followup', section: 'Projects', text: 'Request approval', completed: false,
+    follow_up_of: 'deploy', next_action: { text: 'Wait for response' }, context: 'Approval request sent',
+  }] }), date)
+  assert.equal(addition.additions?.[0].follow_up_of, 'deploy')
+  for (const invalid of [
+    { context: 'multi\nline' },
+    { next_action: { text: 'ok', extra: 'no' } },
+    { next_action: { text: 'ok', section: '###' } },
+    { next_action: { text: 'ok', section: '-Invalid' } },
+    { follow_up_of: 'not safe!' },
+  ]) assert.throws(() => parseTaskUpdates(JSON.stringify({ date, updates: [], additions: [{
+    id: 'bad-addition', section: 'Projects', text: 'Task', completed: false, ...invalid,
+  }] }), date))
+})
+
+test('repository identifiers are explicit, validated context and survive ledger/addition round trips', () => {
+  assert.equal(parseTaskRepo(' monocle '), 'monocle')
+  assert.equal(parseTaskRepo('vend/monocle'), 'vend/monocle')
+  for (const invalid of [undefined, null, '', '  ', '../repo', 'a/../b', 'a/b/c', 'repo name', 'https://host/repo', 'repo\n', 'x'.repeat(201)]) {
+    assert.throws(() => parseTaskRepo(invalid))
+  }
+  const raw = `---\ntitle: "Repo"\ntasks:\n  - section: "Projects"\n    text: "Text mentions vend/other but no explicit repo"\n    id: "repo-task"\n    status: "open"\n    repo: "vend/monocle"\n---\n\n## Projects\n- [ ] Text mentions vend/other but no explicit repo <!-- task-id: repo-task -->\n`
+  const prepared = prepareJournal(raw, date)
+  assert.equal(prepared.tasks[0].repo, 'vend/monocle')
+  assert.match(prepared.generationInput, /Repository context \(not activity\): vend\/monocle/)
+  assert.match(prepared.tasks[0].text, /vend\/other/)
+  const set = prepareJournal(raw, date, parseTaskUpdates(JSON.stringify({ date, updates: [
+    { id: 'repo-task', completed: false, repo: 'monocle' },
+  ] }), date))
+  assert.equal(set.tasks[0].repo, 'monocle')
+  assert.match(set.generationInput, /Repository context \(not activity\): monocle/)
+  const setCandidate = renderJournalCandidate(set, {
+    tags: [], summary: 'The task remains open.', body: '## Projects\nThe task remains open.',
+  })
+  assert.equal(readTaskMetadata(setCandidate.match(/^---\n([\s\S]*?)\n---/)![1], date).get('repo-task')?.repo, 'monocle')
+  const cleared = prepareJournal(raw, date, parseTaskUpdates(JSON.stringify({ date, updates: [
+    { id: 'repo-task', completed: false, text: 'Preserve vend/other as task text', repo: null },
+  ] }), date))
+  assert.doesNotMatch(cleared.generationInput, /Repository context \(not activity\)/)
+  const candidate = renderJournalCandidate(cleared, {
+    tags: [], summary: 'The task remains open.', body: '## Projects\nThe task remains open.',
+  })
+  const saved = readTaskMetadata(candidate.match(/^---\n([\s\S]*?)\n---/)![1], date).get('repo-task')
+  assert.equal(saved?.repo, undefined, 'an explicit clear must not resurrect source-ledger metadata')
+  assert.equal(saved?.text, 'Preserve vend/other as task text')
+  assert.match(candidate, /text: "Preserve vend\/other as task text"/)
+
+  const addition = parseTaskUpdates(JSON.stringify({ date, updates: [], additions: [
+    { id: 'repo-addition', section: 'Projects', text: 'Added task', completed: false, repo: 'mono.core/repo_name-1' },
+  ] }), date)
+  const added = prepareJournal(raw, date, addition)
+  assert.match(added.generationInput, /Repository context \(not activity\): mono\.core\/repo_name-1/)
+  const addedCandidate = renderJournalCandidate(added, {
+    tags: [], summary: 'The task remains open.', body: '## Projects\nThe task remains open.',
+  })
+  assert.equal(readTaskMetadata(addedCandidate.match(/^---\n([\s\S]*?)\n---/)![1], date).get('repo-addition')?.repo, 'mono.core/repo_name-1')
+})
+
+test('review qualifiers in next_action constrain unsupported active-review claims in body and summary', () => {
+  const raw = `---\ntitle: "Completed work with pending review"\ntasks:\n  - section: "Projects"\n    text: "Implement LRX-600 integration"\n    id: "implementation-600"\n    status: "completed"\n    next_action:\n      text: "Awaiting review for LRX-600"\n---\n\n## Projects\n- [x] Implement LRX-600 integration <!-- task-id: implementation-600 -->\n`
+  const tasks = prepareJournal(raw, date).tasks
+  const factual = 'I completed the LRX-600 integration; its review remains pending.'
+  assert.doesNotThrow(() => validateTaskNarrative(factual, `## Projects\n${factual}`, tasks))
+  assert.throws(() => validateTaskNarrative('Completed the integration.', '## Projects\nReviewers are actively reviewing LRX-600.', tasks), /unsupported active-review claim/)
+  assert.throws(() => validateTaskNarrative('Reviewers are actively reviewing LRX-600.', `## Projects\n${factual}`, tasks), /unsupported active-review claim/)
 })
 
 test('checkbox child bullets and wrapped continuations are progress; nested checkboxes stay independent', () => {
@@ -590,6 +701,15 @@ test('writes the full six-task ledger with five completed and one open from chec
   assert.match(candidate, /^tasks:/m)
   assert.doesNotMatch(candidate, /^open_tasks:/m)
   assert.doesNotMatch(candidate.split(/\r?\n---\r?\n\r?\n/)[1] ?? '', /^\s*[-*+]\s+\[[ xX]\]/m)
+})
+
+test('on-hold is preserved by formatting and cannot enter normal generation while active in a draft', () => {
+  const source = `---\ntasks:\n  - section: "Projects"\n    text: "Parked task"\n    id: "parked"\n    status: "on-hold"\n---\n\n## Projects\n- [ ] Parked task <!-- task-id: parked -->\n`
+  const parsed = readTaskMetadata('tasks:\n  - section: "Projects"\n    text: "Parked task"\n    id: "parked"\n    status: "on-hold"\n')
+  const formatted = patchTaskLedgerFrontmatter('---\ntasks:\n  - section: "Projects"\n    text: "Parked task"\n    id: "parked"\n    status: "on-hold"\n---\n', [{ ...parsed.get('parked')!, status: 'on-hold' }])
+  assert.match(formatted, /status: "on-hold"/)
+  assert.throws(() => prepareJournal(source, date), /must be activated from the backlog/)
+  assert.throws(() => prepareJournal(source.replace('- [ ]', '- [x]'), date), /cannot have a checked checkbox/)
 })
 
 test('canonical empty tasks masks legacy metadata and invalid statuses or duplicate IDs fail closed', () => {

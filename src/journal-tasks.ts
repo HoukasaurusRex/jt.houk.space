@@ -27,13 +27,60 @@ export interface OpenTaskMetadata {
   jira_url?: string
   pr_url?: string
   pr_author?: string
+  repo?: string
+}
+
+/** Parse an explicit short repository identifier; task text is never inspected. */
+export const parseTaskRepo = (value: unknown): string => {
+  if (typeof value !== 'string') throw new Error('Task repo must be a repository identifier string.')
+  if (/[\u0000-\u001f\u007f]/.test(value)) throw new Error('Task repo must not contain control characters.')
+  const repo = value.trim()
+  if (!repo || repo.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(repo) ||
+    repo.split('/').some((segment) => segment === '.' || segment === '..')) {
+    throw new Error('Task repo must be a short repository identifier such as monocle or vend/monocle.')
+  }
+  return repo
 }
 
 export type TaskProgressUpdate = { text: string; date?: string }
-export type TaskStatus = 'open' | 'completed'
+export type TaskStatus = 'open' | 'on-hold' | 'completed'
+export type TaskNextAction = { text: string; section?: string; context?: string }
+export const isSafeTaskId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(value)
+
+export const parseTaskContext = (value: unknown): string => {
+  if (typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value)) {
+    throw new Error('Task context must be a non-empty single line.')
+  }
+  return value.trim()
+}
+
+export const parseTaskNextAction = (value: unknown): TaskNextAction => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Task next_action must be an object.')
+  const action = value as Record<string, unknown>
+  if (Object.keys(action).some((key) => !['text', 'section', 'context'].includes(key))) {
+    throw new Error('Task next_action has an unsupported field.')
+  }
+  const line = (key: 'text' | 'section' | 'context'): string => {
+    const field = action[key]
+    if (typeof field !== 'string' || !field.trim() || /[\r\n]/.test(field)) {
+      throw new Error(`Task next_action ${key} must be a non-empty single line.`)
+    }
+    return field.trim()
+  }
+  const section = action.section === undefined ? undefined : line('section')
+  if (section !== undefined && (/^[#\s]*$/.test(section) || section.startsWith('-'))) {
+    throw new Error('Task next_action section must be a valid section heading.')
+  }
+  return { text: line('text'), ...(section !== undefined ? { section } : {}), ...(action.context !== undefined ? { context: line('context') } : {}) }
+}
+
 export interface JournalTaskMetadata extends OpenTaskMetadata {
   status: TaskStatus
   updates?: TaskProgressUpdate[]
+  context?: string
+  next_action?: TaskNextAction
+  follow_up_of?: string
 }
 
 const validIsoDate = (value: unknown): value is string => {
@@ -173,12 +220,12 @@ export const uncheckedBySection = (body: string): Map<string, string[]> => {
 type MetadataList = { present: boolean; entries: Array<Record<string, unknown>> }
 
 const parseProgressMetadata = (lines: string[], start: number, value: string): { updates: TaskProgressUpdate[]; next: number } => {
-  if (value.trim() === '[]') return { updates: [], next: start }
+  if (value.trim() === '[]') return { updates: [], next: start - 1 }
   if (value.trim()) {
     let inline: unknown
     try { inline = JSON.parse(value) } catch { throw new Error('Task progress updates must be a YAML list or inline JSON list.') }
     if (!Array.isArray(inline)) throw new Error('Task progress updates must be a list.')
-    return { updates: inline.map(validateProgressUpdate), next: start }
+    return { updates: inline.map(validateProgressUpdate), next: start - 1 }
   }
   const updates: TaskProgressUpdate[] = []
   let current: Record<string, unknown> | null = null
@@ -211,6 +258,27 @@ const parseProgressMetadata = (lines: string[], start: number, value: string): {
   return { updates, next: index - 1 }
 }
 
+const parseNextActionMetadata = (lines: string[], start: number, value: string): { action: TaskNextAction; next: number } => {
+  if (value.trim()) {
+    let inline: unknown
+    try { inline = JSON.parse(value) } catch { throw new Error('Task next_action must be a nested YAML object or inline JSON object.') }
+    return { action: parseTaskNextAction(inline), next: start }
+  }
+  const action: Record<string, unknown> = {}
+  let index = start
+  for (; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line.trim() === '') continue
+    if (!/^ {6}\S/.test(line)) break
+    const field = line.match(/^ {6}(\w[\w-]*)\s*:\s*(.*)$/)
+    if (!field) throw new Error(`Malformed nested task next_action metadata: ${line}`)
+    if (!['text', 'section', 'context'].includes(field[1])) throw new Error(`Unsupported nested task next_action field: ${field[1]}`)
+    if (Object.hasOwn(action, field[1])) throw new Error(`Duplicate nested task next_action field: ${field[1]}`)
+    action[field[1]] = yamlValue(field[2])
+  }
+  return { action: parseTaskNextAction(action), next: index - 1 }
+}
+
 const metadataList = (frontmatter: string, key: 'tasks' | 'open_tasks'): MetadataList => {
   const lines = frontmatter.split(/\r?\n/)
   const headers = lines.flatMap((line, index) => {
@@ -241,7 +309,13 @@ const metadataList = (frontmatter: string, key: 'tasks' | 'open_tasks'): Metadat
           const parsed = parseProgressMetadata(lines, lineIndex + 1, field[2])
           current.updates = parsed.updates
           lineIndex = parsed.next
+        } else if (field[1] === 'next_action') {
+          if (Object.hasOwn(current, 'next_action')) throw new Error('Duplicate task next_action field.')
+          const parsed = parseNextActionMetadata(lines, lineIndex + 1, field[2])
+          current.next_action = parsed.action
+          lineIndex = parsed.next
         } else {
+          if (Object.hasOwn(current, field[1])) throw new Error(`Duplicate task metadata field: ${field[1]}`)
           current[field[1]] = yamlValue(field[2])
         }
         continue
@@ -263,7 +337,7 @@ export const readTaskMetadata = (frontmatter: string, date = '1970-01-01'): Map<
   const ids = new Set<string>()
   for (const entry of source.entries) {
     const status = canonical.present ? entry.status : 'open'
-    if (canonical.present && status !== 'open' && status !== 'completed') {
+    if (canonical.present && status !== 'open' && status !== 'on-hold' && status !== 'completed') {
       throw new Error(`Invalid canonical task status for ${typeof entry.id === 'string' ? entry.id : '(missing id)'}.`)
     }
     const text = typeof entry.text === 'string' ? entry.text : typeof entry.description === 'string' ? entry.description : ''
@@ -276,6 +350,11 @@ export const readTaskMetadata = (frontmatter: string, date = '1970-01-01'): Map<
       continue
     }
     if (canonical.present && ids.has(id)) throw new Error(`Duplicate canonical task ID: ${id}`)
+    if (!isSafeTaskId(id)) throw new Error(`Task ID is unsafe: ${id}`)
+    const context = entry.context === undefined ? undefined : parseTaskContext(entry.context)
+    const next_action = entry.next_action === undefined ? undefined : parseTaskNextAction(entry.next_action)
+    const follow_up_of = entry.follow_up_of === undefined ? undefined : entry.follow_up_of
+    if (follow_up_of !== undefined && (!isSafeTaskId(follow_up_of) || follow_up_of === id)) throw new Error(`Invalid follow_up_of task ID for ${id}.`)
     ids.add(id)
     result.set(id, {
       id,
@@ -286,8 +365,12 @@ export const readTaskMetadata = (frontmatter: string, date = '1970-01-01'): Map<
       ...(typeof entry.jira_url === 'string' && entry.jira_url ? { jira_url: entry.jira_url } : {}),
       ...(typeof entry.pr_url === 'string' && entry.pr_url ? { pr_url: entry.pr_url } : {}),
       ...(typeof entry.pr_author === 'string' && entry.pr_author ? { pr_author: entry.pr_author } : {}),
+      ...(entry.repo !== undefined ? { repo: parseTaskRepo(entry.repo) } : {}),
       ...(typeof entry.session_id === 'string' && entry.session_id ? { session_id: entry.session_id } : {}),
       ...(Array.isArray(entry.updates) ? { updates: mergeTaskProgressUpdates(entry.updates as TaskProgressUpdate[]) } : {}),
+      ...(context !== undefined ? { context } : {}),
+      ...(next_action !== undefined ? { next_action } : {}),
+      ...(follow_up_of !== undefined ? { follow_up_of } : {}),
     })
   }
   return result
@@ -318,7 +401,16 @@ export const serializeTaskLedger = (tasks: JournalTaskMetadata[]): string[] => t
   ...(task.jira_url ? [`    jira_url: ${JSON.stringify(task.jira_url)}`] : []),
   ...(task.pr_url ? [`    pr_url: ${JSON.stringify(task.pr_url)}`] : []),
   ...(task.pr_author ? [`    pr_author: ${JSON.stringify(task.pr_author)}`] : []),
+  ...(task.repo !== undefined ? [`    repo: ${JSON.stringify(parseTaskRepo(task.repo))}`] : []),
   ...(task.session_id ? [`    session_id: ${JSON.stringify(task.session_id)}`] : []),
+  ...(task.context !== undefined ? [`    context: ${JSON.stringify(parseTaskContext(task.context))}`] : []),
+  ...(task.next_action !== undefined ? [
+    '    next_action:',
+    `      text: ${JSON.stringify(task.next_action.text)}`,
+    ...(task.next_action.section ? [`      section: ${JSON.stringify(task.next_action.section)}`] : []),
+    ...(task.next_action.context ? [`      context: ${JSON.stringify(task.next_action.context)}`] : []),
+  ] : []),
+  ...(task.follow_up_of ? [`    follow_up_of: ${JSON.stringify(task.follow_up_of)}`] : []),
   ...(task.updates !== undefined ? task.updates.length ? [
     '    updates:',
     ...task.updates.flatMap((update) => [

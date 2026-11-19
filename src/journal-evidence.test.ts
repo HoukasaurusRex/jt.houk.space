@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createHash } from 'node:crypto'
 import { afterEach, test } from 'node:test'
-import { parsePrepareArguments, prepareJournalEvidence, type EvidenceRunner } from './journal-evidence.ts'
+import { parsePrepareArguments, prepareJournalEvidence, prepareJournalEvidenceCli, toJournalDecisionView, type EvidenceRunner } from './journal-evidence.ts'
 
 const tempRoot = path.join(process.env.TMPDIR ?? os.tmpdir(), 'opencode')
 fs.mkdirSync(tempRoot, { recursive: true })
@@ -69,6 +70,7 @@ test('prepares bounded evidence and deduplicates ten tasks sharing the same PR a
     assert.equal(calls.filter((call) => call.command === 'gh').length, 1)
     assert.equal(calls.filter((call) => call.command === 'acli').length, 3)
     assert.equal(packet.git.untrackedChanges, 1)
+    assert.equal('conflicts' in packet.git, false)
     assert.ok(packet.git.taskChanges.length > 0)
     assert.equal(packet.git.diff.hasChanges, true)
     const selectedPath = path.join('content', 'journal', filename)
@@ -194,6 +196,76 @@ test('evidence associates bounded progress notes without treating them as task s
     assert.deepEqual(packet.links[0].pullRequests, [])
     assert.equal(packet.evidence.tickets.length, 0)
     assert.equal(packet.evidence.pullRequests.length, 0)
+    const compactTask = toJournalDecisionView(packet).tasks[0]
+    assert.equal(compactTask.sectionTruncated, false)
+    assert.equal(compactTask.outcomeTruncated, false)
+    assert.equal(compactTask.notesOmitted, 2)
+    assert.deepEqual(compactTask.notes[0], {
+      text: longNote.slice(0, 240), date: '2026-10-20', dateSource: 'explicit-note-date', truncated: true, originalTextLength: longNote.length,
+    })
+  })
+})
+
+test('evidence separates current context and explicit next action from dated activity with bounded counts', async () => {
+  await withFixture(async (root, journalDir) => {
+    const date = '2026-10-21'
+    const context = `Current context ${'detail '.repeat(45)}`
+    const actionContext = `Action context ${'detail '.repeat(45)}`
+    const frontmatter = [
+      'tasks:', '  - section: Projects', '    text: "Complete report"', '    id: "report-task"', '    status: completed',
+      `    context: ${JSON.stringify(context)}`, '    next_action:', '      text: "Send the report"', '      section: Operations',
+      `      context: ${JSON.stringify(actionContext)}`, '    follow_up_of: "parent-task"', '    updates:',
+      '      - text: "Prior activity"', '        date: "2026-10-20"', '      - text: "Undated activity"',
+    ].join('\n')
+    fs.writeFileSync(path.join(journalDir, `${date}.draft.md`), journal(date,
+      '## Projects\n- [x] Complete report <!-- task-id: report-task -->', frontmatter))
+    const packet = await prepareJournalEvidence({ cwd: root, now: fixedNow, args: ['--offline'], runner: fixtureRunner([]) })
+    const task = packet.tasks[0]
+    assert.equal(task.completed, true)
+    assert.equal(task.context?.text, context.slice(0, 240))
+    assert.equal(task.context?.truncated, true)
+    assert.equal(task.nextAction?.text, 'Send the report')
+    assert.equal(task.nextAction?.section, 'Operations')
+    assert.equal(task.nextAction?.context?.text, actionContext.slice(0, 240))
+    assert.equal(task.followUpOf, 'parent-task')
+    assert.equal(task.activityDate, date)
+    const decision = toJournalDecisionView(packet).tasks[0]
+    assert.equal(decision.context?.truncated, true)
+    assert.equal(decision.nextAction?.text, 'Send the report')
+    assert.equal(decision.nextAction?.context?.truncated, true)
+    assert.equal(decision.followUpOf, 'parent-task')
+    assert.equal(decision.activityDate, date)
+    assert.deepEqual(decision.notes[0], {
+      text: 'Prior activity', date: '2026-10-20', dateSource: 'explicit-note-date', truncated: false, originalTextLength: 14,
+    })
+    assert.deepEqual(decision.notes[1], {
+      text: 'Undated activity', dateSource: 'containing-journal-entry', truncated: false, originalTextLength: 16,
+    })
+    const compact = toJournalDecisionView(packet)
+    assert.equal(compact.counts.contextTruncated, 1)
+    assert.equal(compact.counts.nextActionContextTruncated, 1)
+  })
+})
+
+test('evidence carries only explicit repository metadata separately from task text', async () => {
+  await withFixture(async (root, journalDir) => {
+    const date = '2026-10-21'
+    const frontmatter = [
+      'tasks:', '  - section: Projects', '    text: "Update other/repo integration"', '    id: repo-task',
+      '    status: open', '    repo: vend/monocle',
+    ].join('\n')
+    fs.writeFileSync(path.join(journalDir, `${date}.draft.md`), journal(date,
+      '## Projects\n- [ ] Update other/repo integration <!-- task-id: repo-task -->\n- [ ] Text mentions monocle only <!-- task-id: no-repo-task -->', frontmatter))
+    const packet = await prepareJournalEvidence({ cwd: root, now: fixedNow, args: ['--offline'], runner: fixtureRunner([]) })
+    assert.equal(packet.tasks[0].repo, 'vend/monocle')
+    assert.equal(packet.tasks[1].repo, undefined)
+    assert.equal(packet.tasks[0].activityDate, date)
+    assert.equal(packet.tasks[0].completed, false)
+    const decision = toJournalDecisionView(packet)
+    assert.equal(decision.tasks[0].repo, 'vend/monocle')
+    assert.equal(decision.tasks[1].repo, undefined)
+    assert.equal(decision.tasks[0].activityDate, date)
+    assert.equal(decision.tasks[0].status, 'open')
   })
 })
 
@@ -370,8 +442,13 @@ test('reports truncation counts and selects the most recent reviews from validat
           isDraft: false,
           headRefOid: 'abc123',
           reviewDecision: null,
-          statusCheckRollup: Array.from({ length: 31 }, (_, index) => ({ name: `check-${index}`, status: 'COMPLETED', conclusion: 'SUCCESS' })),
-          reviews,
+      statusCheckRollup: Array.from({ length: 31 }, (_, index) => ({
+        name: index === 0 ? 'long-check-name-'.repeat(10) : `check-${index}`,
+        status: 'COMPLETED', conclusion: 'SUCCESS',
+      })),
+      reviews: reviews.map((review, index) => index === 30
+        ? { ...review, author: { login: 'long-reviewer-login-'.repeat(10) } }
+        : review),
         }),
         stderr: '',
       }
@@ -388,6 +465,23 @@ test('reports truncation counts and selects the most recent reviews from validat
     assert.equal(pr.data?.reviews.omittedCount, 2)
     assert.equal(pr.data?.reviews.items[0].author, 'reviewer-31')
     assert.equal(pr.data?.reviewDecision, null)
+    const compactPr = toJournalDecisionView(packet).externalEvidence.find((item) => item.source === 'gh')
+    const compactObservation = compactPr?.observation as {
+      reviewDecision: unknown
+      titleTruncated: boolean
+      checks: { truncatedFieldCount: number }
+      reviews: {
+        truncatedFieldCount: number
+        latestObserved: { submittedAt: string }
+        latestObservedScope: string
+      }
+    }
+    assert.equal(compactObservation.reviewDecision, 'unknown')
+    assert.equal(compactObservation.titleTruncated, true)
+    assert.ok(compactObservation.checks.truncatedFieldCount > 0)
+    assert.ok(compactObservation.reviews.truncatedFieldCount > 0)
+    assert.equal(compactObservation.reviews.latestObserved.submittedAt, new Date(Date.UTC(2026, 1, 1)).toISOString())
+    assert.equal(compactObservation.reviews.latestObservedScope, 'retained reviews only; omitted reviews are excluded')
     assert.equal(packet.tasks[0].textTruncated, true)
     assert.ok(packet.tasks[0].originalTextLength > packet.tasks[0].text.length)
     assert.ok(packet.recommendations.some((item) => item.kind === 'implementation-intent-status-review' && /Heuristic only/.test(item.text)))
@@ -413,6 +507,108 @@ test('preserves GitHub empty-string reviewDecision returned for drafts', async (
     const packet = await prepareJournalEvidence({ cwd: root, now: fixedNow, runner })
     assert.equal(packet.evidence.pullRequests[0].status, 'available')
     assert.equal(packet.evidence.pullRequests[0].data?.reviewDecision, '')
+    const pr = toJournalDecisionView(packet).externalEvidence.find((item) => item.source === 'gh')
+    assert.equal(pr?.observation && (pr.observation as Record<string, unknown>).reviewDecision, 'unknown')
+  })
+})
+
+test('decision view keeps one source task, summarizes evidence, and treats absent review decisions as unknown', async () => {
+  await withFixture(async (root, journalDir) => {
+    const date = '2026-10-21'
+    const filename = `${date}.draft.md`
+    const bytesText = journal(date, '## Projects\n- [ ] Review https://github.com/a/b/pull/7 <!-- task-id: compact-task -->')
+    fs.writeFileSync(path.join(journalDir, filename), bytesText)
+    const runner: EvidenceRunner = async (command, args) => {
+      if (command === 'git') {
+        if (args.includes('status')) return { stdout: `UU content/journal/${filename}\n`, stderr: '' }
+        return { stdout: '', stderr: '' }
+      }
+      return {
+        stdout: JSON.stringify({
+          title: 'Current PR', url: 'https://github.com/a/b/pull/7', state: 'OPEN', isDraft: false,
+          headRefOid: 'abc123', statusCheckRollup: [{ name: 'tests', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+          reviews: [{ author: { login: 'reviewer' }, state: 'APPROVED', submittedAt: '2026-10-21T15:00:00Z' }],
+        }),
+        stderr: '',
+      }
+    }
+    const output: string[] = []
+    const originalLog = console.log
+    console.log = (message?: unknown) => { output.push(String(message ?? '')) }
+    try {
+      await prepareJournalEvidenceCli(['--view', 'decision'], { cwd: root, now: fixedNow, runner })
+    } finally {
+      console.log = originalLog
+    }
+    const decision = JSON.parse(output[0])
+    assert.equal(decision.view, 'decision')
+    assert.equal(decision.source.date, date)
+    assert.equal(decision.source.label, 'today draft')
+    assert.equal(decision.source.sha256, createHash('sha256').update(bytesText).digest('hex'))
+    assert.equal(decision.tasks.length, 1)
+    assert.deepEqual(decision.tasks[0], {
+      id: 'compact-task', section: 'Projects', sectionTruncated: false, originalSectionLength: 8,
+      outcome: 'Review https://github.com/a/b/pull/7', outcomeTruncated: false, originalOutcomeLength: 36,
+      checkbox: 'unchecked', status: 'open', activityDate: date, notes: [], notesOmitted: 0,
+    })
+    assert.equal(decision.git.conflicts, 1)
+    const pr = decision.externalEvidence.find((item: { source: string }) => item.source === 'gh')
+    assert.equal(pr.observation.reviewDecision, 'unknown')
+    assert.deepEqual(pr.observation.reviews.latestObserved, { state: 'APPROVED', submittedAt: '2026-10-21T15:00:00Z' })
+    assert.equal('items' in pr.observation.reviews, false)
+    assert.equal(JSON.stringify(decision).includes('statusCheckRollup'), false)
+    assert.ok(decision.externalEvidence.some((item: { source: string; status: string }) => item.source === 'slack' && item.status === 'unavailable'))
+    assert.equal(decision.counts.tasks, 1)
+  })
+})
+
+test('decision view has a smaller measured UTF-8 JSON payload for repeated tasks and CI/review evidence', async (t) => {
+  await withFixture(async (root, journalDir) => {
+    const date = '2026-10-21'
+    const ids = Array.from({ length: 12 }, (_, index) => `measure-${index}`)
+    const body = ids.map((id, index) =>
+      `- [${index % 3 === 0 ? 'x' : ' '}] Implement feature ${index} LRX-300 https://github.com/a/b/pull/42 <!-- task-id: ${id} -->`).join('\n')
+    fs.writeFileSync(path.join(journalDir, `${date}.draft.md`), journal(date, `## Projects\n${body}`))
+    const runner: EvidenceRunner = async (command, args) => {
+      if (command === 'git') return { stdout: '', stderr: '' }
+      if (command === 'gh') {
+        const url = args[2]
+        return {
+          stdout: JSON.stringify({
+            title: 'Representative CI and review evidence', url, state: 'OPEN', isDraft: false,
+            headRefOid: 'abcdef0123456789', reviewDecision: 'APPROVED',
+            statusCheckRollup: Array.from({ length: 16 }, (_, index) => ({
+              name: `workflow-${index}-suite`, status: index % 4 === 0 ? 'QUEUED' : 'COMPLETED',
+              conclusion: index % 4 === 0 ? null : index % 5 === 0 ? 'FAILURE' : 'SUCCESS',
+            })),
+            reviews: Array.from({ length: 12 }, (_, index) => ({
+              author: { login: `reviewer-${index}` }, state: index % 3 === 0 ? 'CHANGES_REQUESTED' : 'APPROVED',
+              submittedAt: new Date(Date.UTC(2026, 9, 21, 12, index)).toISOString(),
+            })),
+          }),
+          stderr: '',
+        }
+      }
+      return {
+        stdout: JSON.stringify({ fields: { summary: 'Implementation ticket', status: { name: 'In Progress' }, updated: '2026-10-21T14:00:00Z' } }),
+        stderr: '',
+      }
+    }
+    const packet = await prepareJournalEvidence({ cwd: root, now: fixedNow, runner })
+    const fullJson = JSON.stringify(packet, null, 2)
+    const decision = toJournalDecisionView(packet, 0)
+    const decisionJson = JSON.stringify(decision, null, 2)
+    const fullBytes = Buffer.byteLength(fullJson, 'utf8')
+    const decisionBytes = Buffer.byteLength(decisionJson, 'utf8')
+    t.diagnostic(`Fixture UTF-8 JSON bytes: full=${fullBytes}; decision=${decisionBytes}`)
+    assert.ok(decisionBytes < fullBytes, `expected decision JSON (${decisionBytes} bytes) to be smaller than full JSON (${fullBytes} bytes)`)
+    assert.deepEqual(decision.tasks.map((task) => task.id), ids)
+    assert.equal(new Set(decision.tasks.map((task) => task.id)).size, ids.length)
+    assert.deepEqual(decision.tasks.map((task) => task.status), ids.map((_, index) => index % 3 === 0 ? 'complete' : 'open'))
+    assert.equal(decision.source.date, date)
+    assert.equal(decision.source.sha256, packet.source.sha256)
+    assert.equal(decision.externalEvidence.find((item) => item.source === 'gh')?.status, 'available')
+    assert.equal(decision.externalEvidence.find((item) => item.source === 'acli')?.status, 'available')
   })
 })
 

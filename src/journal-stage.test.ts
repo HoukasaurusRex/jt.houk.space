@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, test } from 'node:test'
 import { parsePublishArguments, runJournalPublish } from './journal-publish.ts'
-import { formatStagePreview, parseStageArguments, runJournalStage } from './journal-stage.ts'
+import {
+  formatStagePreview,
+  formatStageDecision,
+  parseCompletedStageResponse,
+  parseStageArguments,
+  runJournalStage,
+} from './journal-stage.ts'
 import {
   journalStageInternals,
   publishStagedJournal,
@@ -82,16 +89,132 @@ test('stage and publish CLIs enforce strict argument allowlists', () => {
     date,
     taskUpdatesPath: 'tasks.json',
   })
+  assert.deepEqual(parseStageArguments(['--date', date, '--expect-source-hash', 'a'.repeat(64)]), {
+    date,
+    expectSourceHash: 'a'.repeat(64),
+  })
+  assert.equal(parseStageArguments(['--date', date]).view, undefined, 'full view remains the default')
+  assert.equal(parseStageArguments(['--date', date, '--view', 'decision']).view, 'decision')
+  assert.equal(parseStageArguments(['--date', date, '--view', 'full']).view, 'full')
   assert.throws(() => parseStageArguments([]), /requires --date/)
   assert.throws(() => parseStageArguments(['--date', '2026-02-30']), /Invalid --date/)
   assert.throws(() => parseStageArguments(['--date', '2026-13-01']), /Invalid --date/)
   assert.throws(() => parseStageArguments(['--date', date, '--other', 'x']), /Usage/)
   assert.throws(() => parseStageArguments(['--date', date, '--date', date]), /Duplicate/)
+  assert.throws(() => parseStageArguments(['--date', date, '--expect-source-hash', 'not-a-hash']), /64-character/)
+  assert.throws(() => parseStageArguments(['--date', date, '--view', 'compact']), /must be full or decision/)
+  assert.throws(() => parseStageArguments(['--date', date, '--view', 'decision', '--view', 'full']), /Duplicate --view/)
   assert.deepEqual(parsePublishArguments(['--candidate', 'a'.repeat(64), '--approve-hash', 'b'.repeat(64)]), {
     candidateId: 'a'.repeat(64),
     approveHash: 'b'.repeat(64),
   })
   assert.throws(() => parsePublishArguments(['--candidate', '../escape', '--approve-hash', 'b'.repeat(64)]), /64-character/)
+})
+
+test('decision view emits candidate metadata, prose once, and compact sidecar task facts without the full diff', async () => {
+  const paths = fixture()
+  const result = await stageFixture(paths, {
+    generate: async () => ({
+      journal: {
+        tags: ['testing'],
+        summary: 'Unique decision summary.',
+        body: '## Projects\nThe unique body prose remains pending for LRX-100.',
+      },
+    }),
+  })
+  const output = formatStageDecision(result)
+  assert.match(output, new RegExp(`Candidate ID: ${result.manifest.candidateId}`))
+  assert.match(output, new RegExp(`Candidate SHA-256 \\(approval hash\\): ${result.manifest.candidateSha256}`))
+  assert.match(output, new RegExp(`Destination: ${result.manifest.destinationPath}`))
+  assert.match(output, new RegExp(`Source SHA-256: ${result.manifest.draftSha256}`))
+  assert.match(output, new RegExp(`Task sidecar: ${paths.updatesPath}`))
+  assert.match(output, /Model calls this run: 1/)
+  assert.match(output, /Summary: Unique decision summary\./)
+  assert.equal(output.split('The unique body prose remains pending for LRX-100.').length - 1, 1)
+  assert.equal(output.split('## Projects').length - 1, 1)
+  assert.match(output, /Update task-review: requested open/)
+  assert.match(output, /text="LRX-100 waiting on re-review"/)
+  assert.doesNotMatch(output, /Unified diff|^--- a\//m)
+  assert.doesNotMatch(output, /title: "Stage fixture"/)
+})
+
+test('expected source hash is checked before cached candidate reuse or generation', async () => {
+  const paths = fixture()
+  const staged = await stageFixture(paths)
+  const actualHash = createHash('sha256').update(fs.readFileSync(paths.draftPath)).digest('hex')
+  let calls = 0
+  const generate = async () => {
+    calls += 1
+    return mockGenerate()
+  }
+  await assert.rejects(runJournalStage(
+    ['--date', date, '--task-updates', paths.updatesPath, '--expect-source-hash', 'f'.repeat(64)],
+    paths.root,
+    generate,
+    async () => config(),
+  ), /does not match --expect-source-hash; no candidate was reused or generated/)
+  const reused = await runJournalStage(
+    ['--date', date, '--task-updates', paths.updatesPath, '--expect-source-hash', actualHash],
+    paths.root,
+    generate,
+    async () => config(),
+  )
+  assert.equal(reused.manifest.candidateId, staged.manifest.candidateId)
+  assert.equal(reused.cacheHit, true)
+  assert.equal(calls, 0)
+})
+
+test('completed stage responses parse only after a normal end_turn', () => {
+  const text = 'TAGS: testing, journal\nSUMMARY: Complete summary\n\n## Projects\nCompleted body.'
+  const response = {
+    stop_reason: 'end_turn',
+    content: [{ type: 'text', text }],
+    usage: { input_tokens: 12, output_tokens: 34 },
+  }
+  assert.deepEqual(parseCompletedStageResponse(response), {
+    journal: {
+      tags: ['testing', 'journal'],
+      summary: 'Complete summary',
+      body: '## Projects\nCompleted body.',
+    },
+    usage: { inputTokens: 12, outputTokens: 34 },
+  })
+
+  const truncatedButParseable = {
+    ...response,
+    stop_reason: 'max_tokens',
+    content: [{ type: 'text', text: 'TAGS: testing\nSUMMARY: Apparently valid\n\n## Projects\nTruncated body.' }],
+  }
+  assert.throws(() => parseCompletedStageResponse(truncatedButParseable), /did not complete normally.*max_tokens.*no candidate was staged/)
+  for (const stopReason of [undefined, null, 'stop_sequence', 'tool_use', 'unknown']) {
+    assert.throws(() => parseCompletedStageResponse({ ...response, stop_reason: stopReason }), /did not complete normally/)
+  }
+})
+
+test('an abnormal completion fails staging once without candidate or publication', async () => {
+  const paths = fixture()
+  const originalDraft = fs.readFileSync(paths.draftPath, 'utf8')
+  const publishedPath = path.join(paths.root, 'content', 'journal', `${date}.md`)
+  let calls = 0
+  const generate = async () => {
+    calls += 1
+    return parseCompletedStageResponse({
+      stop_reason: 'max_tokens',
+      content: [{ type: 'text', text: 'TAGS: testing\nSUMMARY: Parseable-looking partial\n\n## Projects\nPartial.' }],
+      usage: { input_tokens: 12, output_tokens: 4096 },
+    })
+  }
+  await assert.rejects(runJournalStage(
+    ['--date', date, '--task-updates', paths.updatesPath], paths.root, generate, async () => config(),
+  ), /did not complete normally.*max_tokens.*no candidate was staged/)
+  await assert.rejects(runJournalStage(
+    ['--date', date, '--task-updates', paths.updatesPath], paths.root, generate, async () => config(),
+  ), /already failed; remediate the inputs/)
+  assert.equal(calls, 1, 'abnormal completion is not retried')
+  assert.equal(fs.readFileSync(paths.draftPath, 'utf8'), originalDraft)
+  assert.equal(fs.existsSync(publishedPath), false)
+  const artifacts = fs.readdirSync(path.join(paths.root, '.cache', 'journal'))
+  assert.equal(artifacts.some((file) => file.startsWith('candidate-') || file.startsWith('manifest-')), false)
 })
 
 test('stages once, stores only ignored cache artifacts, and reuses identical inputs without another call', async () => {
@@ -499,6 +622,67 @@ test('progress and addition fields affect normalized update hashes while note or
   assert.notEqual(journalStageInternals.normalizeUpdates(date, first), journalStageInternals.normalizeUpdates(date, base))
   assert.notEqual(journalStageInternals.normalizeUpdates(date, first), journalStageInternals.normalizeUpdates(date, reversed))
   assert.notEqual(journalStageInternals.normalizeUpdates(date, withAddition), journalStageInternals.normalizeUpdates(date, base))
+  const withContext = { ...base, updates: [{ id: 'task-a', completed: false, context: 'Release is blocked' }] }
+  const withNextAction = { ...base, updates: [{ id: 'task-a', completed: false, next_action: { text: 'Request approval' } }] }
+  const withFollowUp = { ...base, additions: [{ id: 'next', section: 'Projects', text: 'Request approval', completed: false, follow_up_of: 'task-a' }] }
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withContext), journalStageInternals.normalizeUpdates(date, base))
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withNextAction), journalStageInternals.normalizeUpdates(date, base))
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withFollowUp), journalStageInternals.normalizeUpdates(date, base))
+  const withRepo = { ...base, updates: [{ id: 'task-a', completed: false, repo: 'vend/monocle' }] }
+  const withClearedRepo = { ...base, updates: [{ id: 'task-a', completed: false, repo: null }] }
+  const withAdditionRepo = { ...base, additions: [{ id: 'next', section: 'Projects', text: 'Task', completed: false, repo: 'monocle' }] }
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withRepo), journalStageInternals.normalizeUpdates(date, base))
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withClearedRepo), journalStageInternals.normalizeUpdates(date, base))
+  assert.notEqual(journalStageInternals.normalizeUpdates(date, withAdditionRepo), journalStageInternals.normalizeUpdates(date, base))
+})
+
+test('repo-only sidecar edits invalidate staged cache and are visible as context and decision facts', async () => {
+  const paths = fixture()
+  fs.writeFileSync(paths.updatesPath, JSON.stringify({ date, updates: [
+    { id: 'task-review', completed: false, text: 'LRX-100 waiting on re-review' },
+  ] }))
+  let calls = 0
+  let latestInput = ''
+  const generate = async (input: { draftBody: string }) => {
+    calls += 1
+    latestInput = input.draftBody
+    return {
+      journal: {
+        tags: ['testing'],
+        summary: 'The re-review remains pending.',
+        body: '## Projects\nThe re-review remains pending.',
+      },
+      usage: { inputTokens: 1, outputTokens: 1 },
+    }
+  }
+  const first = await stageFixture(paths, { generate })
+  fs.writeFileSync(paths.updatesPath, JSON.stringify({ date, updates: [
+    { id: 'task-review', completed: false, text: 'LRX-100 waiting on re-review', repo: 'vend/monocle' },
+  ] }))
+  const second = await stageFixture(paths, { generate })
+  assert.equal(calls, 2)
+  assert.notEqual(first.manifest.candidateId, second.manifest.candidateId)
+  assert.notEqual(first.manifest.normalizedUpdatesSha256, second.manifest.normalizedUpdatesSha256)
+  assert.equal(second.cacheHit, false)
+  const output = formatStageDecision(second)
+  assert.match(output, /Repository context: "vend\/monocle"/)
+  const candidateMetadata = second.candidate.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? ''
+  assert.match(candidateMetadata, /repo: "vend\/monocle"/)
+  assert.match(latestInput, /Repository context \(not activity\): vend\/monocle/)
+})
+
+test('decision view exposes full validated context, next action, and progress sidecar facts', async () => {
+  const paths = fixture()
+  fs.writeFileSync(paths.updatesPath, JSON.stringify({ date, updates: [{
+    id: 'task-review', completed: false, context: 'Release remains blocked',
+    next_action: { text: 'Request approval', section: 'Operations' },
+    updates: [{ date: '2026-10-19', text: 'Historical note' }],
+  }] }))
+  const result = await stageFixture(paths)
+  const output = formatStageDecision(result)
+  assert.match(output, /Context: "Release remains blocked"/)
+  assert.match(output, /Next action: \{"text":"Request approval","section":"Operations"\}/)
+  assert.match(output, /Progress \(2026-10-19\): Historical note/)
 })
 
 test('staged progress and additions publish exact candidate bytes and reject sidecar tampering', async () => {
@@ -548,4 +732,7 @@ test('staged progress and additions publish exact candidate bytes and reject sid
 
 test('stage pipeline fingerprint includes shared journal task ledger implementation', () => {
   assert.ok(journalStageInternals.pipelineSourceFiles.includes('journal-tasks.ts'))
+  assert.ok(journalStageInternals.pipelineSourceFiles.includes('journal-stage.ts'))
+  assert.ok(journalStageInternals.pipelineSourceFiles.includes('journal-stage-core.ts'))
+  assert.ok(journalStageInternals.pipelineSourceFiles.includes('journal-revise.ts'))
 })

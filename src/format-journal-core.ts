@@ -3,7 +3,11 @@ import * as path from 'path'
 import { createHash, randomUUID } from 'crypto'
 import {
   mergeTaskProgressUpdates,
+  isSafeTaskId,
+  parseTaskContext,
+  parseTaskNextAction,
   parseTaskProgressUpdates,
+  parseTaskRepo,
   patchTaskLedger,
   readTaskMetadata,
   removeSessionFromText,
@@ -11,20 +15,26 @@ import {
   taskProgressLines,
   type JournalTaskMetadata,
   type TaskProgressUpdate,
+  type TaskNextAction,
 } from './journal-tasks.ts'
+import { assertJournalBacklogTransactionClear } from './journal-transaction-guard.ts'
 
 export type FormatArguments = { date: string | null; taskUpdatesPath: string | null }
-export type TaskUpdate = { id: string; completed: boolean; text?: string; updates?: TaskProgressUpdate[] }
+export type TaskUpdate = { id: string; completed: boolean; text?: string; updates?: TaskProgressUpdate[]; context?: string | null; next_action?: TaskNextAction | null; repo?: string | null }
 export type TaskAddition = {
   id: string
   section: string
   text: string
   completed: boolean
   updates?: TaskProgressUpdate[]
+  context?: string
+  next_action?: TaskNextAction
+  follow_up_of?: string
   ticket?: string
   jira_url?: string
   pr_url?: string
   pr_author?: string
+  repo?: string
 }
 export type TaskUpdatesFile = { date: string; updates: TaskUpdate[]; additions?: TaskAddition[] }
 export type JournalTask = {
@@ -37,7 +47,14 @@ export type JournalTask = {
   jira_url?: string
   pr_url?: string
   pr_author?: string
+  repo?: string
   updates?: TaskProgressUpdate[]
+  context?: string
+  next_action?: TaskNextAction
+  follow_up_of?: string
+  contextCleared?: boolean
+  nextActionCleared?: boolean
+  repoCleared?: boolean
   sourceLineIndex?: number
   sourceNoteLineIndexes?: number[]
   sourceIndent?: string
@@ -98,11 +115,11 @@ export const parseTaskUpdates = (raw: string, expectedDate: string): TaskUpdates
       throw new Error(`Task update ${index + 1} must be an object.`)
     }
     const update = value as Record<string, unknown>
-    if (Object.keys(update).some((key) => !['id', 'completed', 'text', 'updates'].includes(key))) {
+    if (Object.keys(update).some((key) => !['id', 'completed', 'text', 'updates', 'context', 'next_action', 'repo'].includes(key))) {
       throw new Error(`Task update ${index + 1} has an unsupported field.`)
     }
-    if (typeof update.id !== 'string' || !update.id.trim() || /[\r\n]/.test(update.id)) {
-      throw new Error(`Task update ${index + 1} needs a non-empty id.`)
+    if (!isSafeTaskId(update.id)) {
+      throw new Error(`Task update ${index + 1} needs a safe task ID.`)
     }
     const id = update.id.trim()
     if (ids.has(id)) throw new Error(`Duplicate task update id: ${id}`)
@@ -115,11 +132,31 @@ export const parseTaskUpdates = (raw: string, expectedDate: string): TaskUpdates
     )) {
       throw new Error(`Task update ${update.id} text must be a non-empty single line.`)
     }
+    if (update.context !== undefined && update.context !== null) {
+      try { parseTaskContext(update.context) } catch { throw new Error(`Task update ${id} context must be a non-empty single line or null.`) }
+    }
+    let next_action: TaskNextAction | null | undefined
+    if (update.next_action !== undefined) {
+      if (update.next_action === null) next_action = null
+      else {
+        try { next_action = parseTaskNextAction(update.next_action) } catch { throw new Error(`Task update ${id} next_action must be a valid object or null.`) }
+      }
+    }
+    let repo: string | null | undefined
+    if (update.repo !== undefined) {
+      if (update.repo === null) repo = null
+      else {
+        try { repo = parseTaskRepo(update.repo) } catch { throw new Error(`Task update ${id} repo must be a valid repository identifier or null.`) }
+      }
+    }
     return {
       id,
       completed: update.completed,
       ...(typeof update.text === 'string' ? { text: update.text.trim() } : {}),
       ...(update.updates !== undefined ? { updates: mergeTaskProgressUpdates(parseTaskProgressUpdates(update.updates)) } : {}),
+      ...(update.context !== undefined ? { context: update.context === null ? null : parseTaskContext(update.context) } : {}),
+      ...(next_action !== undefined ? { next_action } : {}),
+      ...(repo !== undefined ? { repo } : {}),
     }
   })
   if (record.additions !== undefined && !Array.isArray(record.additions)) throw new Error('Task additions must be an array.')
@@ -127,9 +164,9 @@ export const parseTaskUpdates = (raw: string, expectedDate: string): TaskUpdates
   const additions = (record.additions as unknown[] | undefined)?.map((value, index): TaskAddition => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Task addition ${index + 1} must be an object.`)
     const addition = value as Record<string, unknown>
-    const allowed = ['id', 'section', 'text', 'completed', 'updates', 'ticket', 'jira_url', 'pr_url', 'pr_author']
+    const allowed = ['id', 'section', 'text', 'completed', 'updates', 'ticket', 'jira_url', 'pr_url', 'pr_author', 'context', 'next_action', 'follow_up_of', 'repo']
     if (Object.keys(addition).some((key) => !allowed.includes(key))) throw new Error(`Task addition ${index + 1} has an unsupported field.`)
-    if (typeof addition.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(addition.id)) {
+    if (!isSafeTaskId(addition.id)) {
       throw new Error(`Task addition ${index + 1} needs a safe task ID.`)
     }
     const id = addition.id
@@ -160,6 +197,15 @@ export const parseTaskUpdates = (raw: string, expectedDate: string): TaskUpdates
       result[key] = link
     }
     if (addition.pr_author !== undefined) result.pr_author = lineValue('pr_author')
+    if (addition.repo !== undefined) {
+      try { result.repo = parseTaskRepo(addition.repo) } catch { throw new Error(`Task addition ${id} repo must be a valid repository identifier.`) }
+    }
+    if (addition.context !== undefined) result.context = parseTaskContext(addition.context)
+    if (addition.next_action !== undefined) result.next_action = parseTaskNextAction(addition.next_action)
+    if (addition.follow_up_of !== undefined) {
+      if (!isSafeTaskId(addition.follow_up_of) || addition.follow_up_of === id) throw new Error(`Task addition ${id} follow_up_of must be a safe, different task ID.`)
+      result.follow_up_of = addition.follow_up_of
+    }
     return result
   })
   return { date: expectedDate, updates, ...(additions !== undefined ? { additions } : {}) }
@@ -251,6 +297,7 @@ export const parseJournalTasks = (body: string, date: string): { sections: strin
         ...(text.match(/\b[A-Z][A-Z0-9]+-\d+\b/) ? { ticket: text.match(/\b[A-Z][A-Z0-9]+-\d+\b/)![0] } : {}),
         ...(sessionIdFromText(rawText) ? { session_id: sessionIdFromText(rawText) } : {}),
       }
+      if (!isSafeTaskId(task.id)) throw new Error(`Checkbox task has an unsafe task ID: ${task.id}`)
       tasks.push(task)
       taskStack.push({ task, indent })
       lastNote = null
@@ -304,6 +351,18 @@ export const applyTaskUpdates = (tasks: JournalTask[], updates: TaskUpdate[]): J
     if (!task) throw new Error(`Unknown task update id: ${update.id}`)
     task.completed = update.completed
     if (update.updates !== undefined) task.updates = update.updates.map((entry) => ({ ...entry }))
+    if (update.context !== undefined) {
+      if (update.context === null) { delete task.context; task.contextCleared = true }
+      else { task.context = parseTaskContext(update.context); task.contextCleared = false }
+    }
+    if (update.next_action !== undefined) {
+      if (update.next_action === null) { delete task.next_action; task.nextActionCleared = true }
+      else { task.next_action = parseTaskNextAction(update.next_action); task.nextActionCleared = false }
+    }
+    if (update.repo !== undefined) {
+      if (update.repo === null) { delete task.repo; task.repoCleared = true }
+      else { task.repo = parseTaskRepo(update.repo); task.repoCleared = false }
+    }
     if (update.text !== undefined) {
       const updatedSession = sessionIdFromText(update.text)
       task.text = cleanTaskText(update.text)
@@ -317,6 +376,12 @@ export const applyTaskUpdates = (tasks: JournalTask[], updates: TaskUpdate[]): J
 }
 
 export const prepareDraftForGeneration = (body: string, tasks: JournalTask[]): string => {
+  const taskContextLines = (task: JournalTask, indent = '  '): string[] => [
+    ...(task.repo !== undefined ? [`${indent}- Repository context (not activity): ${parseTaskRepo(task.repo)}`] : []),
+    ...(task.context !== undefined ? [`${indent}- Background/current context (not activity): ${task.context}`] : []),
+    ...(task.next_action !== undefined ? [`${indent}- Pending next action (not completed): ${task.next_action.text}${task.next_action.section ? ` (section: ${task.next_action.section})` : ''}${task.next_action.context ? ` — ${task.next_action.context}` : ''}`] : []),
+    ...(task.follow_up_of !== undefined ? [`${indent}- Follow-up of task: ${task.follow_up_of}`] : []),
+  ]
   const sourceLines = body.split(/\r?\n/)
   const removedNotes = new Set(tasks.flatMap((task) => task.sourceNoteLineIndexes ?? []))
   const tasksByLine = new Map(tasks
@@ -332,6 +397,7 @@ export const prepareDraftForGeneration = (body: string, tasks: JournalTask[]): s
     }
     lines.push(`${task.sourcePrefix}${task.completed ? 'x' : ' '}${task.sourceMiddle}${task.text} <!-- task-id: ${task.id} -->`)
     lines.push(...taskProgressLines(task.updates ?? [], `${task.sourceIndent ?? ''}  `))
+    lines.push(...taskContextLines(task, `${task.sourceIndent ?? ''}  `))
   }
   const additions = tasks.filter((task) => task.sourceLineIndex === undefined)
   const bySection = new Map<string, JournalTask[]>()
@@ -356,6 +422,7 @@ export const prepareDraftForGeneration = (body: string, tasks: JournalTask[]): s
     const additionLines = sectionTasks.flatMap((task) => [
       `- [${task.completed ? 'x' : ' '}] ${task.text} <!-- task-id: ${task.id} -->`,
       ...taskProgressLines(task.updates ?? []),
+      ...taskContextLines(task),
     ])
     lines.splice(insertion, 0, ...additionLines)
     for (const [heading, index] of headingIndexes) if (index > headingIndex) headingIndexes.set(heading, index + additionLines.length)
@@ -380,12 +447,28 @@ export const prepareJournal = (
   const { frontmatter, body } = splitJournal(raw)
   const metadata = readTaskMetadata(frontmatter, date)
   const parsed = parseJournalTasks(body, date)
+  for (const task of parsed.tasks) {
+    const prior = metadata.get(task.id) ?? [...metadata.values()].find((entry) => entry.section === task.section && entry.text.toLowerCase() === task.text.toLowerCase())
+    if (prior?.status === 'on-hold') {
+      if (task.completed) throw new Error(`On-hold task ${task.id} cannot have a checked checkbox.`)
+      throw new Error(`On-hold task ${task.id} must be activated from the backlog before journal preparation.`)
+    }
+  }
   if (updates && updates.date !== date) throw new Error(`Task updates date must match ${date}.`)
   const tasks = parsed.tasks.map((task) => {
     const prior = metadata.get(task.id) ?? [...metadata.values()].find((entry) =>
       entry.section === task.section && entry.text.toLowerCase() === task.text.toLowerCase())
-    const progress = mergeTaskProgressUpdates(prior?.updates, task.updates)
-    return { ...task, ...(prior?.updates !== undefined || task.updates !== undefined ? { updates: progress } : {}) }
+    // Reconcile body notes with metadata from this same draft; prior-day inheritance belongs to the start lane.
+    return {
+      ...task,
+      ...(prior?.context !== undefined ? { context: prior.context } : {}),
+      ...(prior?.repo !== undefined ? { repo: parseTaskRepo(prior.repo) } : {}),
+      ...(prior?.next_action !== undefined ? { next_action: prior.next_action } : {}),
+      ...(prior?.follow_up_of !== undefined ? { follow_up_of: prior.follow_up_of } : {}),
+      ...(prior?.updates !== undefined || task.updates !== undefined
+        ? { updates: mergeTaskProgressUpdates(prior?.updates, task.updates) }
+        : {}),
+    }
   })
   applyTaskUpdates(tasks, updates?.updates ?? [])
   const taskIds = new Set(tasks.map((task) => task.id))
@@ -403,7 +486,11 @@ export const prepareJournal = (
       text: addition.text,
       completed: addition.completed,
       ...(addition.ticket ? { ticket: addition.ticket } : {}),
+      ...(addition.repo !== undefined ? { repo: addition.repo } : {}),
       ...(addition.updates !== undefined ? { updates: addition.updates } : {}),
+      ...(addition.context !== undefined ? { context: addition.context } : {}),
+      ...(addition.next_action !== undefined ? { next_action: addition.next_action } : {}),
+      ...(addition.follow_up_of !== undefined ? { follow_up_of: addition.follow_up_of } : {}),
       ...(addition.jira_url ? { jira_url: addition.jira_url } : {}),
       ...(addition.pr_url ? { pr_url: addition.pr_url } : {}),
       ...(addition.pr_author ? { pr_author: addition.pr_author } : {}),
@@ -439,18 +526,25 @@ export const patchTaskLedgerFrontmatter = (frontmatter: string, tasks: JournalTa
   const metadata: JournalTaskMetadata[] = tasks.map((task) => {
     const prior = existing.get(task.id) ?? [...existing.values()].find((entry) =>
       entry.section === task.section && entry.text.toLowerCase() === task.text.toLowerCase())
+    if (prior?.status === 'on-hold' && task.completed) {
+      throw new Error(`On-hold task ${task.id} cannot have a checked checkbox; use the backlog lifecycle command.`)
+    }
     return {
       ...prior,
       section: task.section,
       text: task.text,
       id: task.id,
-      status: task.completed ? 'completed' : 'open',
+      status: prior?.status === 'on-hold' ? 'on-hold' : task.completed ? 'completed' : 'open',
       ...(task.ticket ? { ticket: task.ticket } : {}),
       ...(task.session_id ? { session_id: task.session_id } : {}),
       ...(task.jira_url ? { jira_url: task.jira_url } : {}),
       ...(task.pr_url ? { pr_url: task.pr_url } : {}),
       ...(task.pr_author ? { pr_author: task.pr_author } : {}),
-      ...(task.updates !== undefined ? { updates: task.updates } : prior?.updates !== undefined ? { updates: prior.updates } : {}),
+      ...(task.repo !== undefined ? { repo: parseTaskRepo(task.repo) } : task.repoCleared ? { repo: undefined } : prior?.repo !== undefined ? { repo: prior.repo } : {}),
+      updates: task.updates,
+      ...(task.context !== undefined ? { context: task.context } : task.contextCleared ? { context: undefined } : prior?.context !== undefined ? { context: prior.context } : {}),
+      ...(task.next_action !== undefined ? { next_action: task.next_action } : task.nextActionCleared ? { next_action: undefined } : prior?.next_action !== undefined ? { next_action: prior.next_action } : {}),
+      ...(task.follow_up_of !== undefined ? { follow_up_of: task.follow_up_of } : prior?.follow_up_of !== undefined ? { follow_up_of: prior.follow_up_of } : {}),
     }
   })
   return patchTaskLedger(frontmatter, metadata)
@@ -563,9 +657,15 @@ export const validateTaskNarrative = (summary: string, body: string, tasks: Jour
   const reviewFollowup = /\bfollow[ -]up\b.*\breview\b/i
   for (const task of tasks) {
     const related = tasks.filter((entry) => entry.id === task.id || referencesTask(entry.text, task))
-    const source = [task.text, ...(task.updates ?? []).map((update) => update.text)].join(' ')
+    const taskEvidence = (entry: JournalTask): string[] => [
+      entry.text,
+      ...(entry.updates ?? []).map((update) => update.text),
+      ...(entry.context === undefined ? [] : [entry.context]),
+      ...(entry.next_action === undefined ? [] : [entry.next_action.text, ...(entry.next_action.context === undefined ? [] : [entry.next_action.context])]),
+    ]
+    const source = taskEvidence(task).join(' ')
     const pendingReview = /\b(?:awaiting|waiting\s+(?:on|for)|pending)\b.{0,40}\b(?:re-)?review\b/i.test(source)
-    const supportedActiveReview = related.some((entry) => [entry.text, ...(entry.updates ?? []).map((update) => update.text)].some((text) => activeReview.test(text)))
+    const supportedActiveReview = related.some((entry) => taskEvidence(entry).some((text) => activeReview.test(text)))
     const supportedFollowup = related.some((entry) => entry.completed && reviewFollowup.test(entry.text))
     for (const sentence of sentences) {
       if (!referencesTask(sentence, task)) continue
@@ -625,6 +725,7 @@ export const formatAndPublish = async ({
   beforePublish,
 }: FormatDependencies): Promise<void> => {
   if (path.basename(draftPath) !== `${date}.draft.md`) throw new Error(`Draft filename must match ${date}.`)
+  assertJournalBacklogTransactionClear(path.resolve(path.dirname(draftPath), '..', '..'))
   const original = fs.readFileSync(draftPath, 'utf8')
   const prepared = prepareJournal(original, date, updates)
   if (fs.existsSync(finalPath)) throw new Error(`Published journal already exists: ${finalPath}`)

@@ -1,11 +1,13 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { journalDate } from './journal-date.ts'
-import { mergeTaskProgressUpdates, readTaskMetadata, type TaskProgressUpdate } from './journal-tasks.ts'
+import { mergeTaskProgressUpdates, readTaskMetadata, type TaskNextAction, type TaskProgressUpdate } from './journal-tasks.ts'
 import { parseJournalTasks, splitJournal, type JournalTask } from './format-journal-core.ts'
+import { assertJournalBacklogTransactionClear } from './journal-transaction-guard.ts'
 
-export type BriefArguments = { date: string | null; priorityTaskIds: string[]; format: 'markdown' | 'json'; help: boolean }
+export type BriefArguments = { date: string | null; priorityTaskIds: string[]; format: 'markdown' | 'json'; view: 'full' | 'decision'; help: boolean }
 
 export type JournalBriefV1 = {
   version: 1
@@ -34,12 +36,63 @@ export type JournalBriefTask = {
     metadataField?: 'tasks' | 'open_tasks'
   }
   updates: TaskProgressUpdate[]
+  context?: string
+  next_action?: TaskNextAction
+  follow_up_of?: string
+  repo?: string
 }
 
 export type JournalBriefOutcome = {
   section: string
   text: string
   source: { journalDate: string; file: string; kind: 'non-checkbox-bullet' | 'journal-prose' }
+}
+
+export type JournalBriefDecisionViewV1 = {
+  version: 1
+  view: 'decision'
+  source: { file: string; date: string; label: string; sha256: string }
+  selection: JournalBriefV1['selection']
+  tasks: Array<{
+    id: string
+    section: string
+    sectionTruncated: boolean
+    originalSectionLength: number
+    outcome: string
+    outcomeTruncated: boolean
+    originalOutcomeLength: number
+    context?: { text: string; truncated: boolean; originalTextLength: number }
+    nextAction?: {
+      text: string; truncated: boolean; originalTextLength: number; section?: string
+      context?: { text: string; truncated: boolean; originalTextLength: number }
+    }
+    followUpOf?: string
+    repo?: string
+    checkbox: 'checked' | 'unchecked' | null
+    status: 'complete' | 'open'
+    source: {
+      statusSource: 'checkbox' | 'task-metadata'
+      metadataField?: 'tasks' | 'open_tasks'
+    }
+    notes: Array<{ text: string; date?: string; dateSource?: 'explicit-note-date' | 'containing-journal-entry'; truncated: boolean; originalTextLength: number }>
+    notesOmitted: number
+    notesTruncated: number
+  }>
+  outcomes: Array<{ section: string; text: string; kind: JournalBriefOutcome['source']['kind'] }>
+  notes: string[]
+  counts: {
+    tasks: number
+    sectionTruncated: number
+    taskTextTruncated: number
+    taskNotesTruncated: number
+    omittedTaskNotes: number
+    contextTruncated: number
+    nextActionTruncated: number
+    nextActionContextTruncated: number
+    outcomes: number
+    omittedOutcomes: number
+    outcomeTextTruncated: number
+  }
 }
 
 export type BuildBriefOptions = {
@@ -61,6 +114,8 @@ export const parseBriefArguments = (args: string[]): BriefArguments => {
   let help = false
   let format: 'markdown' | 'json' = 'markdown'
   let formatSet = false
+  let view: 'full' | 'decision' = 'full'
+  let viewSet = false
   const priorityTaskIds: string[] = []
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index]
@@ -84,6 +139,16 @@ export const parseBriefArguments = (args: string[]): BriefArguments => {
       index += 1
       continue
     }
+    if (flag === '--view') {
+      const value = args[index + 1]
+      if (viewSet || (value !== 'full' && value !== 'decision')) {
+        throw new Error('--view must be full or decision and may be supplied once.')
+      }
+      view = value
+      viewSet = true
+      index += 1
+      continue
+    }
     if (flag === '--priority-task') {
       const value = args[index + 1]
       if (!value || value.startsWith('--') || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/.test(value)) {
@@ -94,9 +159,9 @@ export const parseBriefArguments = (args: string[]): BriefArguments => {
       index += 1
       continue
     }
-    throw new Error(`Unknown argument: ${flag}. Usage: journal:brief [--date YYYY-MM-DD] [--priority-task TASK_ID ...] [--format markdown|json] [--help]`)
+    throw new Error(`Unknown argument: ${flag}. Usage: journal:brief [--date YYYY-MM-DD] [--priority-task TASK_ID ...] [--format markdown|json] [--view full|decision] [--help]`)
   }
-  return { date, priorityTaskIds, format, help }
+  return { date, priorityTaskIds, format, view, help }
 }
 
 const dateFromName = (name: string, extension: 'draft' | 'published'): string | null => {
@@ -182,6 +247,10 @@ const toBriefTask = (task: BriefSourceTask, date: string, file: string): Journal
     ...(task.metadataField ? { metadataField: task.metadataField } : {}),
   },
   updates: task.updates ?? [],
+  ...(task.context ? { context: task.context } : {}),
+  ...(task.next_action ? { next_action: task.next_action } : {}),
+  ...(task.follow_up_of ? { follow_up_of: task.follow_up_of } : {}),
+  ...(task.repo ? { repo: task.repo } : {}),
 })
 
 const nextCalendarDate = (date: string): string => {
@@ -294,16 +363,18 @@ const outcomesFromBody = (body: string, date: string, file: string): JournalBrie
   return outcomes
 }
 
-export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promise<JournalBriefV1> => {
+const buildJournalBriefDetailed = async (options: BuildBriefOptions = {}): Promise<{ brief: JournalBriefV1; sourceSha256: string; taskOrder: string[] }> => {
   const args = parseBriefArguments(options.args ?? [])
   if (args.help) throw new Error('HELP_REQUESTED')
   const now = options.now ?? new Date()
   const localToday = journalDate(now, options.timeZone ?? 'America/Toronto')
   const cwd = await fs.realpath(path.resolve(options.cwd ?? process.cwd()))
+  assertJournalBacklogTransactionClear(cwd)
   const journalDir = await canonicalJournalDir(cwd, path.resolve(options.journalDir ?? path.join(cwd, 'content', 'journal')))
   const selected = await selectJournal(journalDir, args.date, localToday)
   const selectedFile = await canonicalJournalFile(journalDir, selected.filePath)
-  const raw = await fs.readFile(selectedFile, 'utf8')
+  const rawBytes = await fs.readFile(selectedFile)
+  const raw = rawBytes.toString('utf8')
   const { frontmatter, body } = splitJournal(raw)
   const parsedTasks = body.trim() ? parseJournalTasks(body, selected.date).tasks : []
   const metadata = readTaskMetadata(frontmatter, selected.date)
@@ -317,7 +388,7 @@ export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promis
     checkboxTextCounts.set(key, (checkboxTextCounts.get(key) ?? 0) + 1)
   }
   const matchedMetadataIds = new Set<string>()
-  const tasks: BriefSourceTask[] = parsedTasks.map((task) => {
+  const tasks: BriefSourceTask[] = parsedTasks.flatMap((task) => {
     const textMatches = [...metadata.values()].filter((entry) => textKey(entry.section, entry.text) === textKey(task.section, task.text))
     const matchingMetadata = metadata.get(task.id) ?? (
       checkboxTextCounts.get(textKey(task.section, task.text)) === 1 && textMatches.length === 1
@@ -325,14 +396,23 @@ export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promis
         : undefined
     )
     if (matchingMetadata) matchedMetadataIds.add(matchingMetadata.id)
-    return {
+    if (matchingMetadata?.status === 'on-hold') {
+      if (task.completed) throw new Error(`On-hold task ${task.id} cannot have a checked checkbox.`)
+      return []
+    }
+    return [{
       ...task,
       statusSource: 'checkbox',
       updates: mergeTaskProgressUpdates(matchingMetadata?.updates, task.updates),
-    }
+      ...(matchingMetadata?.context ? { context: matchingMetadata.context } : {}),
+      ...(matchingMetadata?.next_action ? { next_action: matchingMetadata.next_action } : {}),
+      ...(matchingMetadata?.follow_up_of ? { follow_up_of: matchingMetadata.follow_up_of } : {}),
+      ...(matchingMetadata?.repo ? { repo: matchingMetadata.repo } : {}),
+    }]
   })
   if (isPublished) {
     for (const task of metadata.values()) {
+      if (task.status === 'on-hold') continue
       if (matchedMetadataIds.has(task.id)) continue
       tasks.push({
         section: task.section,
@@ -342,6 +422,10 @@ export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promis
         statusSource: 'task-metadata',
         metadataField,
         updates: task.updates ?? [],
+        ...(task.context ? { context: task.context } : {}),
+        ...(task.next_action ? { next_action: task.next_action } : {}),
+        ...(task.follow_up_of ? { follow_up_of: task.follow_up_of } : {}),
+        ...(task.repo ? { repo: task.repo } : {}),
         ...(task.ticket ? { ticket: task.ticket } : {}),
         ...(task.session_id ? { session_id: task.session_id } : {}),
       })
@@ -363,7 +447,7 @@ export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promis
     .map((task) => toBriefTask(task, selected.date, file))
   const selectedPriorities = args.priorityTaskIds.map((id) => toBriefTask(taskById.get(id)!, selected.date, file))
   const outcomes = outcomesFromBody(body, selected.date, file)
-  return {
+  const brief: JournalBriefV1 = {
     version: 1,
     source: { file, date: selected.date, label: selected.label },
     selection: { requestedDate: args.date, localToday, fallback: selected.label.startsWith('latest published journal') },
@@ -396,6 +480,122 @@ export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promis
       'No assignment or ownership is inferred.',
     ].filter(Boolean),
   }
+  return { brief, sourceSha256: createHash('sha256').update(rawBytes).digest('hex'), taskOrder: tasks.map((task) => task.id) }
+}
+
+export const buildJournalBrief = async (options: BuildBriefOptions = {}): Promise<JournalBriefV1> =>
+  (await buildJournalBriefDetailed(options)).brief
+
+const DECISION_TEXT_LIMIT = 240
+const DECISION_NOTES_LIMIT = 5
+const DECISION_OUTCOMES_LIMIT = 20
+const compactText = (text: string): string => text.replace(/[\r\n\t]+/g, ' ').trim().slice(0, DECISION_TEXT_LIMIT)
+
+const toJournalBriefDecisionView = (brief: JournalBriefV1, sourceSha256: string, taskOrder: string[]): JournalBriefDecisionViewV1 => {
+  const taskById = new Map([...brief.completed, ...brief.open].map((task) => [task.id, task]))
+  const tasks = taskOrder.flatMap((id) => taskById.has(id) ? [taskById.get(id)!] : [])
+  const outcomes = brief.outcomes.slice(0, DECISION_OUTCOMES_LIMIT)
+  return {
+    version: 1,
+    view: 'decision',
+    source: { ...brief.source, sha256: sourceSha256 },
+    selection: brief.selection,
+    tasks: tasks.map((task) => ({
+      id: task.id,
+      section: compactText(task.section),
+      sectionTruncated: task.section.length > DECISION_TEXT_LIMIT,
+      originalSectionLength: task.section.length,
+      outcome: compactText(task.text),
+      outcomeTruncated: task.text.length > DECISION_TEXT_LIMIT,
+      originalOutcomeLength: task.text.length,
+      ...(task.context ? { context: {
+        text: compactText(task.context), truncated: task.context.length > DECISION_TEXT_LIMIT, originalTextLength: task.context.length,
+      } } : {}),
+      ...(task.next_action ? { nextAction: {
+        text: compactText(task.next_action.text), truncated: task.next_action.text.length > DECISION_TEXT_LIMIT,
+        originalTextLength: task.next_action.text.length,
+        ...(task.next_action.section ? { section: compactText(task.next_action.section) } : {}),
+        ...(task.next_action.context ? { context: {
+          text: compactText(task.next_action.context), truncated: task.next_action.context.length > DECISION_TEXT_LIMIT,
+          originalTextLength: task.next_action.context.length,
+        } } : {}),
+      } } : {}),
+      ...(task.follow_up_of ? { followUpOf: task.follow_up_of } : {}),
+      ...(task.repo ? { repo: task.repo } : {}),
+      checkbox: task.source.statusSource === 'checkbox'
+        ? task.source.checkbox === 'complete' ? 'checked' : 'unchecked'
+        : null,
+      status: task.status,
+      activityDate: task.source.journalDate,
+      source: {
+        statusSource: task.source.statusSource,
+        ...(task.source.metadataField ? { metadataField: task.source.metadataField } : {}),
+      },
+      notes: task.updates.slice(0, DECISION_NOTES_LIMIT)
+        .map((update) => ({
+          text: update.text.slice(0, DECISION_TEXT_LIMIT),
+          ...(update.date ? { date: update.date } : {}),
+          dateSource: update.date ? 'explicit-note-date' as const : 'containing-journal-entry' as const,
+          truncated: update.text.length > DECISION_TEXT_LIMIT,
+          originalTextLength: update.text.length,
+        })),
+      notesOmitted: Math.max(0, task.updates.length - DECISION_NOTES_LIMIT),
+      notesTruncated: task.updates.filter((update) => update.text.length > DECISION_TEXT_LIMIT).length,
+    })),
+    outcomes: outcomes.map((outcome) => ({
+      section: compactText(outcome.section), text: compactText(outcome.text), kind: outcome.source.kind,
+    })),
+    notes: brief.notes,
+    counts: {
+      tasks: tasks.length,
+      sectionTruncated: tasks.filter((task) => task.section.length > DECISION_TEXT_LIMIT).length,
+      taskTextTruncated: tasks.filter((task) => task.text.length > DECISION_TEXT_LIMIT).length,
+      taskNotesTruncated: tasks.reduce((count, task) => count + task.updates.filter((update) =>
+        update.text.length > DECISION_TEXT_LIMIT).length, 0),
+      omittedTaskNotes: tasks.reduce((count, task) => count + Math.max(0, task.updates.length - DECISION_NOTES_LIMIT), 0),
+      contextTruncated: tasks.filter((task) => Boolean(task.context && task.context.length > DECISION_TEXT_LIMIT)).length,
+      nextActionTruncated: tasks.filter((task) => Boolean(task.next_action && task.next_action.text.length > DECISION_TEXT_LIMIT)).length,
+      nextActionContextTruncated: tasks.filter((task) => Boolean(task.next_action?.context && task.next_action.context.length > DECISION_TEXT_LIMIT)).length,
+      outcomes: outcomes.length,
+      omittedOutcomes: brief.outcomes.length - outcomes.length,
+      outcomeTextTruncated: outcomes.filter((outcome) => outcome.text.length > DECISION_TEXT_LIMIT).length,
+    },
+  }
+}
+
+export const renderJournalBriefDecisionMarkdown = (view: JournalBriefDecisionViewV1): string => {
+  const lines = [
+    `# Decision brief — ${view.source.date}`,
+    '',
+    `Source: \`${view.source.file}\` (${view.source.label}); SHA-256: \`${view.source.sha256}\`; requested date: ${view.selection.requestedDate ?? 'none'}; local today: ${view.selection.localToday}; ${view.selection.fallback ? 'fallback used' : 'no fallback used'}.`,
+    '',
+    '## Tasks (source status; no completion inference)',
+    ...(view.tasks.length ? view.tasks.map((task) => {
+      const checkbox = task.checkbox === null ? 'metadata' : task.checkbox === 'checked' ? 'x' : ' '
+      const source = task.source.statusSource === 'task-metadata'
+        ? `; task-metadata:${task.source.metadataField ?? 'unknown'}; no checkbox`
+        : ''
+      const section = `${task.section || 'Unsectioned'}${task.sectionTruncated ? ' [truncated]' : ''}`
+      const outcome = `${task.outcome}${task.outcomeTruncated ? ' [truncated]' : ''}`
+      const notes = task.notes.length ? ` — ${task.notes.map((note) =>
+        `${note.date ? `${note.date}: ` : `[undated; recorded in ${task.activityDate} entry] `}${note.text}${note.truncated ? ' [truncated]' : ''}`).join('; ')}` : ''
+      const context = task.context ? `; context: ${task.context.text}${task.context.truncated ? ' [truncated]' : ''}` : ''
+      const nextAction = task.nextAction ? `; next action: ${task.nextAction.text}${task.nextAction.truncated ? ' [truncated]' : ''}${task.nextAction.section ? ` [section: ${task.nextAction.section}]` : ''}${task.nextAction.context ? ` (action context: ${task.nextAction.context.text}${task.nextAction.context.truncated ? ' [truncated]' : ''})` : ''}` : ''
+      const lineage = task.followUpOf ? `; follow-up of: ${task.followUpOf}` : ''
+      const repo = task.repo ? `; repository: ${task.repo}` : ''
+      const omitted = task.notesOmitted ? ` (${task.notesOmitted} notes omitted)` : ''
+      const truncated = task.notesTruncated ? ` (${task.notesTruncated} notes truncated)` : ''
+      return `- [${checkbox}] **${section}** (${task.status}; ${task.id}${source}): ${outcome}${repo}${context}${nextAction}${lineage}${notes}${omitted}${truncated}`
+    }) : ['_No tasks recorded._']),
+    '',
+    '## Captured source outcomes (not task completion claims)',
+    ...(view.outcomes.length ? view.outcomes.map((outcome) => `- **${outcome.section || 'Unsectioned'}**: ${outcome.text}`) : ['_No source outcomes recorded._']),
+    '',
+    '## Notes',
+    ...view.notes.map((note) => `- ${note}`),
+     `- Truncation counts: ${JSON.stringify({ section: view.counts.sectionTruncated, taskText: view.counts.taskTextTruncated, taskNotes: view.counts.taskNotesTruncated, context: view.counts.contextTruncated, nextAction: view.counts.nextActionTruncated, nextActionContext: view.counts.nextActionContextTruncated, omittedTaskNotes: view.counts.omittedTaskNotes, omittedOutcomes: view.counts.omittedOutcomes, outcomeText: view.counts.outcomeTextTruncated })}`,
+  ]
+  return `${lines.join('\n')}\n`
 }
 
 const markdownTask = (task: JournalBriefTask): string =>
@@ -403,7 +603,13 @@ const markdownTask = (task: JournalBriefTask): string =>
     task.source.statusSource === 'checkbox'
       ? `- [${task.source.checkbox === 'complete' ? 'x' : ' '}] **${task.section || 'Unsectioned'}**: ${task.text} (task ${task.id})`
       : `- **[${task.status.toUpperCase()} · task metadata] ${task.section || 'Unsectioned'}**: ${task.text} (task ${task.id}; ${task.source.metadataField})`,
-    ...task.updates.map((update) => `  - ${update.date ? `${update.date}: ` : ''}${update.text}`),
+    ...task.updates.map((update) => update.date
+      ? `  - ${update.date}: ${update.text}`
+      : `  - Undated activity recorded in ${task.source.journalDate} entry: ${update.text}`),
+    ...(task.context ? [`  - Current task context: ${task.context}`] : []),
+    ...(task.next_action ? [`  - Explicit next action: ${task.next_action.text}${task.next_action.section ? ` (section: ${task.next_action.section})` : ''}${task.next_action.context ? ` — ${task.next_action.context}` : ''}`] : []),
+    ...(task.follow_up_of ? [`  - Follow-up of task: ${task.follow_up_of}`] : []),
+    ...(task.repo ? [`  - Repository context (not activity): ${task.repo}`] : []),
   ].join('\n')
 
 export const renderJournalBriefMarkdown = (brief: JournalBriefV1): string => {
@@ -445,11 +651,16 @@ export const journalBriefCli = async (
 ): Promise<void> => {
   const parsed = parseBriefArguments(args)
   if (parsed.help) {
-    console.log('Usage: journal:brief [--date YYYY-MM-DD] [--priority-task TASK_ID ...] [--format markdown|json] [--help]\nRead-only: emits a deterministic standup brief from journal source facts only.')
+    console.log('Usage: journal:brief [--date YYYY-MM-DD] [--priority-task TASK_ID ...] [--format markdown|json] [--view full|decision] [--help]\nRead-only: emits a deterministic standup brief from journal source facts only.')
     return
   }
-  const brief = await buildJournalBrief({ ...options, args })
-  console.log(parsed.format === 'json' ? JSON.stringify(brief, null, 2) : renderJournalBriefMarkdown(brief))
+  const { brief, sourceSha256, taskOrder } = await buildJournalBriefDetailed({ ...options, args })
+  if (parsed.view === 'decision') {
+    const decision = toJournalBriefDecisionView(brief, sourceSha256, taskOrder)
+    console.log(parsed.format === 'json' ? JSON.stringify(decision, null, 2) : renderJournalBriefDecisionMarkdown(decision))
+  } else {
+    console.log(parsed.format === 'json' ? JSON.stringify(brief, null, 2) : renderJournalBriefMarkdown(brief))
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

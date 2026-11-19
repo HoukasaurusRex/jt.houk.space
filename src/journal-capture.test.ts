@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { captureOutcome, parseCaptureArgs, runCapture } from './journal-capture.ts'
@@ -151,5 +151,166 @@ test('preview mode leaves the injected journal directory untouched', async () =>
   } finally {
     console.log = log
     await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+const captureAt = new Date('2026-01-15T17:30:00.000Z')
+const captureDraftName = '2026-01-15.draft.md'
+const captureFixture = fixture.replace('2026-01-15T04:30:00.000Z', '2026-01-15T17:30:00.000Z')
+
+const previewCapture = async (args: string[], journalDir: string, now = captureAt) => {
+  const output: string[] = []
+  const result = await runCapture(parseCaptureArgs(args), { now, journalDir, logger: { log: (message) => output.push(message) } })
+  const approval = output.find((line) => line.startsWith('Preview approval inputs'))
+  assert.ok(approval, 'preview should print its exact approval inputs')
+  const match = approval.match(/--at (\S+) --approve-hash ([a-f0-9]{64})$/)
+  assert.ok(match, 'preview should print a canonical time and SHA-256 hash')
+  return { result, at: match[1], hash: match[2], output }
+}
+
+const applyCapture = (args: string[], at: string, hash: string) =>
+  parseCaptureArgs([...args, '--confirm', '--at', at, '--approve-hash', hash])
+
+test('capture applies only an unchanged source and rejects reuse of a stale preview token', async () => {
+  const journalDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-apply-'))
+  const filePath = path.join(journalDir, captureDraftName)
+  const log = console.log
+  try {
+    await writeFile(filePath, captureFixture)
+    const args = ['--task-id', 'task-one', '--complete', 'Completed after review']
+    const preview = await previewCapture(args, journalDir)
+    assert.equal(await readFile(filePath, 'utf8'), captureFixture)
+    const output: string[] = []
+    await runCapture(applyCapture(args, preview.at, preview.hash), {
+      now: captureAt, journalDir, logger: { log: (message) => output.push(message) },
+    })
+    const applied = await readFile(filePath, 'utf8')
+    assert.match(applied, /- \[x\] First thing LRX-123 <!-- task-id: task-one -->\n  - Completed after review/)
+    assert.match(applied, /- \[ \] Second thing LRX-123 <!-- task-id: task-two -->/)
+    await assert.rejects(runCapture(applyCapture(args, preview.at, preview.hash), {
+      now: captureAt, journalDir, logger: { log: () => {} },
+    }), /Approval hash does not match/)
+    assert.equal(await readFile(filePath, 'utf8'), applied)
+  } finally {
+    console.log = log
+    await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+test('capture preview prints only deterministic changed lines and its exact source and approval inputs', async () => {
+  const journalDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-output-'))
+  const filePath = path.join(journalDir, captureDraftName)
+  const source = `${captureFixture}\n## Private Notes\nUnrelated unchanged journal context.\n`
+  try {
+    await writeFile(filePath, source)
+    const preview = await previewCapture(['--task-id', 'task-one', '--complete', 'Completed after review'], journalDir)
+    const printed = preview.output.join('\n')
+    assert.match(printed, new RegExp(`Dry run: ${filePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\(2026-01-15\\)`))
+    assert.match(printed, /Source SHA-256: [a-f0-9]{64}/)
+    assert.match(printed, /-- \[ \] First thing LRX-123/)
+    assert.match(printed, /\+- \[x\] First thing LRX-123/)
+    assert.match(printed, /\+  - Completed after review/)
+    assert.match(printed, /\+    status: "completed"/)
+    assert.match(printed, /\+    status: "open"/)
+    assert.doesNotMatch(printed, /Unrelated unchanged journal context/)
+    assert.doesNotMatch(printed, /## Private Notes/)
+    assert.equal((printed.match(/--at /g) ?? []).length, 1)
+    assert.equal((printed.match(/--approve-hash /g) ?? []).length, 1)
+    assert.equal(await readFile(filePath, 'utf8'), source)
+  } finally {
+    await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+test('capture rejects changed source and changed options before writing', async () => {
+  const journalDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-stale-'))
+  const filePath = path.join(journalDir, captureDraftName)
+  try {
+    const args = ['--task-id', 'task-one', 'Progress note']
+    await writeFile(filePath, captureFixture)
+    const optionPreview = await previewCapture(args, journalDir)
+    await assert.rejects(runCapture(applyCapture(['--task-id', 'task-one', 'Different note'], optionPreview.at, optionPreview.hash), {
+      now: captureAt, journalDir, logger: { log: () => {} },
+    }), /Approval hash does not match/)
+    assert.equal(await readFile(filePath, 'utf8'), captureFixture)
+
+    const sourcePreview = await previewCapture(args, journalDir)
+    const changedSource = captureFixture.replace('- [ ] First thing', '- [x] First thing')
+    await writeFile(filePath, changedSource)
+    await assert.rejects(runCapture(applyCapture(args, sourcePreview.at, sourcePreview.hash), {
+      now: captureAt, journalDir, logger: { log: () => {} },
+    }), /Approval hash does not match/)
+    assert.equal(await readFile(filePath, 'utf8'), changedSource)
+  } finally {
+    await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+test('capture rejects a preview after the America/Toronto date rolls over', async () => {
+  const journalDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-rollover-'))
+  const filePath = path.join(journalDir, captureDraftName)
+  try {
+    await writeFile(filePath, captureFixture)
+    const args = ['A safe outcome']
+    const preview = await previewCapture(args, journalDir)
+    await assert.rejects(runCapture(applyCapture(args, preview.at, preview.hash), {
+      now: new Date('2026-01-16T17:30:00.000Z'), journalDir, logger: { log: () => {} },
+    }), /Preview date has rolled over in America\/Toronto/)
+    assert.equal(await readFile(filePath, 'utf8'), captureFixture)
+  } finally {
+    await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+test('capture approval arguments reject missing, malformed, duplicate, and preview-only tokens', () => {
+  assert.throws(() => parseCaptureArgs(['--confirm', 'Outcome']), /requires both --at and --approve-hash/)
+  assert.throws(() => parseCaptureArgs(['--confirm', '--at', 'yesterday', '--approve-hash', 'bad', 'Outcome']), /canonical ISO timestamp/)
+  assert.throws(() => parseCaptureArgs(['--confirm', '--at', captureAt.toISOString(), '--approve-hash', 'bad', 'Outcome']), /64-character lowercase SHA-256/)
+  assert.throws(() => parseCaptureArgs(['--confirm', '--at', captureAt.toISOString(), '--at', captureAt.toISOString(), '--approve-hash', 'a'.repeat(64), 'Outcome']), /--at may only be specified once/)
+  assert.throws(() => parseCaptureArgs(['--confirm', '--at', captureAt.toISOString(), '--approve-hash', 'a'.repeat(64), '--approve-hash', 'a'.repeat(64), 'Outcome']), /--approve-hash may only be specified once/)
+  assert.throws(() => parseCaptureArgs(['--at', captureAt.toISOString(), 'Outcome']), /only valid with --confirm/)
+  assert.throws(() => parseCaptureArgs(['--date', '2026-01-14', 'Outcome']), /Unknown option/)
+})
+
+test('capture preview and apply safely support an initially missing draft', async () => {
+  const journalDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-missing-'))
+  const filePath = path.join(journalDir, captureDraftName)
+  try {
+    const args = ['First outcome']
+    const preview = await previewCapture(args, journalDir)
+    assert.deepEqual(await readdir(journalDir), [])
+    const diff = preview.output.find((line) => line.startsWith('--- /dev/null'))
+    assert.ok(diff, 'a missing draft should use new-file diff headers')
+    assert.match(diff, /^\+\+\+ /m)
+    assert.match(diff, /^\+title: /m, 'preview should include the generated scaffold')
+    const addedLines = diff.split('\n')
+      .filter((line) => line.startsWith('+') && !line.startsWith('+++ '))
+      .map((line) => line.slice(1))
+    assert.equal(addedLines.join('\n'), preview.result.raw)
+    await runCapture(applyCapture(args, preview.at, preview.hash), {
+      now: captureAt, journalDir, logger: { log: () => {} },
+    })
+    assert.equal(await readFile(filePath, 'utf8'), preview.result.raw)
+    assert.match(await readFile(filePath, 'utf8'), /- First outcome/)
+  } finally {
+    await rm(journalDir, { recursive: true, force: true })
+  }
+})
+
+test('capture approval cannot be reused for a different target path', async () => {
+  const sourceDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-target-source-'))
+  const targetDir = await mkdtemp(path.join(os.tmpdir(), 'journal-capture-target-other-'))
+  try {
+    await writeFile(path.join(sourceDir, captureDraftName), captureFixture)
+    const args = ['Different target']
+    const preview = await previewCapture(args, sourceDir)
+    await assert.rejects(runCapture(applyCapture(args, preview.at, preview.hash), {
+      now: captureAt, journalDir: targetDir, logger: { log: () => {} },
+    }), /Approval hash does not match/)
+    assert.deepEqual(await readdir(targetDir), [])
+    assert.equal(await readFile(path.join(sourceDir, captureDraftName), 'utf8'), captureFixture)
+  } finally {
+    await rm(sourceDir, { recursive: true, force: true })
+    await rm(targetDir, { recursive: true, force: true })
   }
 })

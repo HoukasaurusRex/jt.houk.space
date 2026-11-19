@@ -2,9 +2,10 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { createHash } from 'node:crypto'
 import { journalDate } from './journal-date.ts'
-import { mergeTaskProgressUpdates, readTaskMetadata, type TaskProgressUpdate } from './journal-tasks.ts'
+import { mergeTaskProgressUpdates, readTaskMetadata, type TaskNextAction, type TaskProgressUpdate } from './journal-tasks.ts'
 import { splitJournal, parseJournalTasks } from './format-journal-core.ts'
 import type { EvidenceRunner } from './journal-evidence.ts'
+import { readJournalBacklog } from './journal-backlog.ts'
 
 const COMMAND_TIMEOUT_MS = 8_000
 const COMMAND_MAX_BUFFER = 256 * 1024
@@ -16,6 +17,8 @@ const MAX_CANDIDATE_TEXT = 180
 const MAX_PR_URLS = 50
 const DEFAULT_LIMIT = 10
 const MAX_LIMIT = 25
+const ASSIGNED_JIRA_QUERY = 'assignee = currentUser() AND statusCategory != Done ORDER BY key ASC'
+const MAX_TEAMMATE_MAP_BYTES = 64 * 1024
 const TICKET_KEY = /^[A-Z][A-Z0-9]+-\d+$/
 
 export type MorningArguments = {
@@ -55,6 +58,7 @@ type GithubIdentity = { status: 'available' | 'unavailable' | 'skipped'; reason?
 export type MorningSource = { file: string; date: string; sha256: string; taskId?: string }
 export type MorningMetadata = { ticket?: string; jiraUrl?: string; pullRequests?: string[]; prAuthor?: string; sessionId?: string }
 export type MorningProgressUpdate = TaskProgressUpdate & { textLength: number; truncated: boolean }
+export type MorningNextAction = { text: string; textLength: number; truncated: boolean; section?: string; context?: string; contextLength?: number; contextTruncated?: boolean }
 
 export type MorningCheckEvidence = {
   items: Array<{ name: string; status: string; conclusion: string | null }>
@@ -82,11 +86,31 @@ export type MorningCandidateCurrent = {
   isDraft: boolean
   headRefOid: string
   checksAndReviews: MorningReviewSummary
+  author: MorningReviewAuthor
+}
+
+export type MorningReviewAuthor = {
+  login: string | null
+  displayName: string | null
+  classification: 'team' | 'external' | 'unavailable' | 'unknown' | 'ambiguous'
+  suggestedSection: 'Team Reviews' | 'External Reviews' | null
+  evidence: {
+    source: 'local-teammate-map' | 'valid-map-no-match' | 'teammate-map-unavailable' | 'author-unavailable' | 'conflicting-map-matches'
+    matches: number
+  }
+}
+export type MorningSuggestedTask = {
+  section: 'Team Reviews' | 'External Reviews' | null
+  outcome: string
+  outcomeLength: number
+  outcomeTruncated: boolean
+  metadata: { ticket?: string; jira_url?: string; pr_url: string; pr_author?: string }
+  classification: MorningReviewAuthor
 }
 
 export type MorningPacketCandidate = {
   id: string
-  kind: 'carry' | 'today' | 'review-request' | 'reconciliation-only'
+  kind: 'carry' | 'today' | 'follow-up' | 'review-request' | 'reconciliation-only' | 'jira-assigned'
   category: string | null
   categorySource: 'journal-heading' | 'prior-metadata' | 'not-a-journal-heading'
   summary: string
@@ -96,10 +120,19 @@ export type MorningPacketCandidate = {
   selectionReason?: string
   source?: MorningSource
   metadata?: MorningMetadata
+  repo?: string
+  context?: { text: string; textLength: number; truncated: boolean }
+  nextAction?: MorningNextAction
+  followUpOf?: string
+  activityDate?: string
+  activityProvenance?: 'previous-day-activity' | 'current-entry-activity'
+  contextRole?: 'background-context'
   updates?: MorningProgressUpdate[]
   updatesOmitted?: number
   updatesTruncated?: number
   current?: MorningCandidateCurrent
+  suggestedTask?: MorningSuggestedTask
+  externalStatus?: string
 }
 
 export type MorningTicket = { key: string; summary: string; status: string }
@@ -133,6 +166,25 @@ export type MorningJiraCoverage = {
   returned: number
   notReturned: number
   unsupportedRanges: number
+  reusedAssigned: number
+  assigned: MorningJiraAssignedCoverage
+  directDetail?: { status: EvidenceStatus; requested: number; returned: number; reason?: string }
+}
+export type MorningJiraAssignedCoverage = {
+  status: EvidenceStatus
+  query: string
+  source: 'acli jira workitem search --paginate'
+  identityProvenance: 'currentUser() Jira query'
+  observed: number
+  unique: number
+  shown: number
+  omitted: number
+  deferred?: number
+  invalid: number
+  duplicate: number
+  complete: boolean
+  paginated: boolean
+  reason?: string
 }
 export type MorningCoverageSet = {
   local: MorningLocalCoverage
@@ -146,6 +198,8 @@ export type MorningRequestBudget = {
   githubCurrentPullRequestMetadata: number
   githubShortlistedChecksAndReviews: number
   jiraBatchSearch: number
+  assignedJiraSearch: number
+  directJiraDetail: number
   concurrencyLimit: number
   timeoutMs: number
 }
@@ -160,6 +214,8 @@ export type MorningPullRequestDetail =
       isDraft: boolean
       headRefOid: string
       requestedReviewer: boolean
+      author: MorningReviewAuthor
+      suggestedTask: MorningSuggestedTask
       category: null
       categorySource: 'not-a-journal-heading'
       checksAndReviews: MorningReviewSummary
@@ -170,7 +226,7 @@ export type MorningPullRequestDetail =
 type PullRequestDetailWithoutTickets =
   | {
       type: 'pull-request'; status: 'available'; id: string; text: string; url: string; state: string;
-      isDraft: boolean; headRefOid: string; requestedReviewer: boolean; category: null;
+      isDraft: boolean; headRefOid: string; requestedReviewer: boolean; author: MorningReviewAuthor; suggestedTask: MorningSuggestedTask; category: null;
       categorySource: 'not-a-journal-heading'; checksAndReviews: MorningReviewSummary
     }
   | { type: 'pull-request'; status: 'unavailable'; id: string; reason: string; url: string }
@@ -185,11 +241,30 @@ export type MorningDetail =
          categorySource: MorningPacketCandidate['categorySource']
          selectable: boolean
       selectionReason?: string
-       source: MorningSource | null
-       metadata: MorningMetadata | null
-       updates: TaskProgressUpdate[]
-       tickets: string[]
+        source: MorningSource | null
+        metadata: MorningMetadata | null
+        repo?: string
+        updates: TaskProgressUpdate[]
+        context: string | null
+        nextAction: TaskNextAction | null
+        followUpOf: string | null
+        activityProvenance: 'previous-day-activity' | 'current-entry-activity' | null
+        contextRole: 'background-context' | null
+        tickets: string[]
     }
+  | {
+      type: 'jira-assigned'
+      status: 'available'
+      id: string
+      text: string
+      key: string
+      externalStatus: string
+      category: null
+      categorySource: 'not-a-journal-heading'
+      metadata: MorningMetadata
+      tickets: string[]
+    }
+  | { type: 'jira-assigned'; status: 'unavailable' | 'skipped'; id: string; reason: string; tickets: string[] }
   | {
       type: 'candidate-not-found'
       status: 'unavailable'
@@ -204,12 +279,14 @@ type MorningPacketBase = {
   mode: 'morning'
   date: string
   observedAt: string
+  backlog?: { available: boolean; count: number; deferredAssignedCount: number }
   candidates: MorningPacketCandidate[]
   counts: {
     local: number
     reviewRequests: number
     linkedPullRequests: number
     tickets: number
+    assignedTickets?: number
     shown: number
     omitted: number
     omittedLocal: number
@@ -220,6 +297,7 @@ type MorningPacketBase = {
   freshness: { localDraftDate?: string | null; latestCompletedDate?: string | null; externalEvidenceObservedAt?: string }
   requestBudget: MorningRequestBudget
   suppliedTickets?: string[]
+  assignedTicketIndex?: Array<{ key: string; id: string; deferred: boolean }>
   stats: { durationMs: number }
 }
 export type MorningOverviewPacket = MorningPacketBase & { view: 'overview' }
@@ -229,7 +307,7 @@ export type MorningPacket = MorningOverviewPacket | MorningDetailPacket | Mornin
 
 type Candidate = {
   id: string
-  kind: 'carry' | 'today' | 'review-request' | 'reconciliation-only'
+  kind: 'carry' | 'today' | 'follow-up' | 'review-request' | 'reconciliation-only' | 'jira-assigned'
   category: string | null
   categorySource: MorningPacketCandidate['categorySource']
   text: string
@@ -237,8 +315,17 @@ type Candidate = {
   selectionReason?: string
   source?: MorningSource
   metadata?: MorningMetadata
+  repo?: string
+  context?: string
+  nextAction?: TaskNextAction
+  followUpOf?: string
+  activityDate?: string
+  activityProvenance?: 'previous-day-activity' | 'current-entry-activity'
+  contextRole?: 'background-context'
   updates?: TaskProgressUpdate[]
   current?: MorningCandidateCurrent
+  suggestedTask?: MorningSuggestedTask
+  externalStatus?: string
 }
 type Coverage = MorningCoverage
 
@@ -390,6 +477,8 @@ type LocalRead = {
   candidates: Candidate[]
   completedTaskIds: string[]
   completedFingerprints: string[]
+  taskIds: string[]
+  followUpOf: string[]
   status: 'available' | 'missing' | 'invalid'
   file?: string
   date?: string
@@ -405,7 +494,7 @@ const localCandidates = async (
 ): Promise<LocalRead> => {
   const fullPath = path.join(journalDir, file)
   const raw = await readJournalFile(fullPath, journalDir)
-  if (raw === null) return { candidates: [], completedTaskIds: [], completedFingerprints: [], status: 'missing' }
+   if (raw === null) return { candidates: [], completedTaskIds: [], completedFingerprints: [], taskIds: [], followUpOf: [], status: 'missing' }
   const digest = hash(raw)
   try {
     const { frontmatter, body } = splitJournal(raw)
@@ -415,12 +504,37 @@ const localCandidates = async (
     const completedTasks = parsed.tasks.filter((task) => task.completed)
     const completedTaskIds = completedTasks.map((task) => task.id)
     const completedFingerprints = completedTasks.map((task) => hash(`${task.section}\n${task.text}`))
+    const taskIds = [...new Set([...parsed.tasks.map((task) => task.id), ...[...metadata.values()].map((task) => task.id)])]
+    const followUpOf = [...new Set([...metadata.values()].flatMap((task) => task.follow_up_of ? [task.follow_up_of] : []))]
     const tasks: Candidate[] = []
     for (const task of parsed.tasks) {
-      if (task.completed) continue
       const meta = metadata.get(task.id) ?? [...metadata.values()].find((entry) => entry.text === task.text && entry.section === task.section)
       const taskId = meta?.id ?? task.id
+      if (meta?.status === 'on-hold') {
+        if (task.completed) throw new Error(`On-hold task ${task.id} cannot have a checked checkbox.`)
+        continue
+      }
       const updates = mergeTaskProgressUpdates(meta?.updates, task.updates)
+      if (task.completed) {
+        if (kind === 'carry' && meta?.next_action) tasks.push({
+          id: `follow-up-${hash(taskId).slice(0, 16)}`, kind: 'follow-up', category: meta.next_action.section ?? task.section,
+          categorySource: 'prior-metadata', text: meta.next_action.text, selectable: true,
+          source: { file: path.relative(cwd, fullPath), date, sha256: digest, taskId },
+            ...(meta.context ? { context: meta.context } : {}), nextAction: meta.next_action,
+            ...(meta.follow_up_of ? { followUpOf: meta.follow_up_of } : {}), activityDate: date,
+            ...(meta.repo ? { repo: meta.repo } : {}),
+            activityProvenance: 'previous-day-activity', ...(meta.context ? { contextRole: 'background-context' as const } : {}),
+          updates,
+          metadata: {
+            ...(meta.ticket ? { ticket: meta.ticket } : {}),
+            ...(meta.jira_url ? { jiraUrl: meta.jira_url } : {}),
+            ...(meta.pr_url ? { pullRequests: [meta.pr_url] } : {}),
+            ...(meta.pr_author ? { prAuthor: meta.pr_author } : {}),
+            ...(meta.session_id ? { sessionId: meta.session_id } : {}),
+          },
+        })
+        continue
+      }
       const hasWriterId = /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(taskId)
       tasks.push({
         id: `local-${hash(taskId).slice(0, 16)}`,
@@ -429,6 +543,13 @@ const localCandidates = async (
         categorySource: 'journal-heading',
         text: task.text,
         updates,
+        ...(meta?.context ? { context: meta.context } : {}),
+        ...(meta?.next_action ? { nextAction: meta.next_action } : {}),
+        ...((meta?.repo ?? task.repo) ? { repo: meta?.repo ?? task.repo } : {}),
+        ...(meta?.follow_up_of ? { followUpOf: meta.follow_up_of } : {}),
+        activityDate: date,
+        activityProvenance: kind === 'carry' ? 'previous-day-activity' : 'current-entry-activity',
+        ...(meta?.context ? { contextRole: 'background-context' as const } : {}),
         selectable: hasWriterId,
         ...(!hasWriterId ? { selectionReason: 'task-id-not-writer-safe' } : {}),
         source: { file: path.relative(cwd, fullPath), date, sha256: digest, taskId },
@@ -442,21 +563,42 @@ const localCandidates = async (
       })
     }
     for (const meta of metadata.values()) {
-      if (!meta.id || !meta.text.trim()) continue
-      const matchingTask = byId.get(meta.id) ?? parsed.tasks.find((task) => task.text === meta.text && task.section === meta.section)
-      if (matchingTask) {
+       if (!meta.id || !meta.text.trim()) continue
+       const matchingTask = byId.get(meta.id) ?? parsed.tasks.find((task) => task.text === meta.text && task.section === meta.section)
+       if (meta.status === 'on-hold') {
+         if (matchingTask?.completed) throw new Error(`On-hold task ${meta.id} cannot have a checked checkbox.`)
+         continue
+       }
+       if (matchingTask) {
         if (matchingTask.completed) {
           if (!completedTaskIds.includes(meta.id)) completedTaskIds.push(meta.id)
           const fingerprint = hash(`${matchingTask.section}\n${matchingTask.text}`)
           if (!completedFingerprints.includes(fingerprint)) completedFingerprints.push(fingerprint)
         }
         continue
-      }
-      if (meta.status === 'completed') {
+       }
+       if (meta.status === 'completed') {
         if (!completedTaskIds.includes(meta.id)) completedTaskIds.push(meta.id)
         const fingerprint = hash(`${meta.section}\n${meta.text}`)
         if (!completedFingerprints.includes(fingerprint)) completedFingerprints.push(fingerprint)
-        continue
+         if (kind === 'carry' && meta.next_action) tasks.push({
+           id: `follow-up-${hash(meta.id).slice(0, 16)}`, kind: 'follow-up', category: meta.next_action.section ?? meta.section,
+           categorySource: 'prior-metadata', text: meta.next_action.text, selectable: true,
+           source: { file: path.relative(cwd, fullPath), date, sha256: digest, taskId: meta.id },
+           ...(meta.context ? { context: meta.context } : {}), nextAction: meta.next_action,
+           ...(meta.follow_up_of ? { followUpOf: meta.follow_up_of } : {}), activityDate: date,
+           ...(meta.repo ? { repo: meta.repo } : {}),
+           activityProvenance: 'previous-day-activity', ...(meta.context ? { contextRole: 'background-context' as const } : {}),
+           updates: mergeTaskProgressUpdates(meta.updates),
+           metadata: {
+             ...(meta.ticket ? { ticket: meta.ticket } : {}),
+             ...(meta.jira_url ? { jiraUrl: meta.jira_url } : {}),
+             ...(meta.pr_url ? { pullRequests: [meta.pr_url] } : {}),
+             ...(meta.pr_author ? { prAuthor: meta.pr_author } : {}),
+             ...(meta.session_id ? { sessionId: meta.session_id } : {}),
+           },
+         })
+         continue
       }
       const hasWriterId = /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(meta.id)
       const updates = mergeTaskProgressUpdates(meta.updates)
@@ -465,8 +607,15 @@ const localCandidates = async (
         kind: hasWriterId ? kind : 'reconciliation-only',
         category: meta.section || 'Projects',
         categorySource: 'prior-metadata',
-        text: meta.text,
-        updates,
+         text: meta.text,
+         updates,
+         ...(meta.context ? { context: meta.context } : {}),
+          ...(meta.next_action ? { nextAction: meta.next_action } : {}),
+          ...(meta.follow_up_of ? { followUpOf: meta.follow_up_of } : {}),
+          ...(meta.repo ? { repo: meta.repo } : {}),
+          activityDate: date,
+         activityProvenance: kind === 'carry' ? 'previous-day-activity' : 'current-entry-activity',
+         ...(meta.context ? { contextRole: 'background-context' as const } : {}),
         selectable: hasWriterId,
         ...(!hasWriterId ? { selectionReason: 'task-id-not-writer-safe' } : {}),
         source: { file: path.relative(cwd, fullPath), date, sha256: digest, taskId: meta.id },
@@ -479,9 +628,9 @@ const localCandidates = async (
         },
       })
     }
-    return { candidates: tasks, completedTaskIds, completedFingerprints, status: 'available', file: path.relative(cwd, fullPath), date, sha256: digest }
+    return { candidates: tasks, completedTaskIds, completedFingerprints, taskIds, followUpOf, status: 'available', file: path.relative(cwd, fullPath), date, sha256: digest }
   } catch {
-    return { candidates: [], completedTaskIds: [], completedFingerprints: [], status: 'invalid', file: path.relative(cwd, fullPath), date, sha256: digest }
+    return { candidates: [], completedTaskIds: [], completedFingerprints: [], taskIds: [], followUpOf: [], status: 'invalid', file: path.relative(cwd, fullPath), date, sha256: digest }
   }
 }
 
@@ -517,6 +666,7 @@ type PullRequestCurrent =
   | {
       status: 'available'
       title: string
+      authorLogin: string | null
       state: string
       isDraft: boolean
       headRefOid: string
@@ -538,11 +688,80 @@ const prFromCandidateId = (id: string): GithubItem | null => {
 
 const githubRequest = async (runner: EvidenceRunner, cwd: string, args: string[]) => runRead(runner, 'gh', args, cwd)
 
+type TeammateMap = { status: 'available'; entries: Array<{ nickname: string; github: string | null }> } | { status: 'unavailable' }
+
+const readTeammateMap = async (cwd: string): Promise<TeammateMap> => {
+  const file = path.join(cwd, 'config', 'journal-teammates.local.json')
+  try {
+    const stat = await fs.lstat(file)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_TEAMMATE_MAP_BYTES) return { status: 'unavailable' }
+    const realRoot = await fs.realpath(cwd)
+    const realFile = await fs.realpath(file)
+    if (!isWithin(realRoot, realFile)) return { status: 'unavailable' }
+    const contents = await fs.readFile(realFile, 'utf8')
+    if (Buffer.byteLength(contents, 'utf8') > MAX_TEAMMATE_MAP_BYTES) return { status: 'unavailable' }
+    const parsed: unknown = parseJson(contents)
+    if (!isObject(parsed)) return { status: 'unavailable' }
+    const entries: Array<{ nickname: string; github: string | null }> = []
+    for (const [name, value] of Object.entries(parsed)) {
+      if (!name.trim() || !isObject(value) || typeof value.full_name !== 'string' || !value.full_name.trim() || value.full_name.length > 120 || /[\r\n]/.test(value.full_name) ||
+        !(value.github === null || (typeof value.github === 'string' && /^[A-Za-z0-9-]{1,39}$/.test(value.github))) ||
+        typeof value.nickname !== 'string' || !value.nickname.trim() || value.nickname.length > 120 || /[\r\n]/.test(value.nickname)) return { status: 'unavailable' }
+      if (value.github !== null) entries.push({ nickname: value.nickname.trim(), github: value.github })
+    }
+    return { status: 'available', entries }
+  } catch { return { status: 'unavailable' } }
+}
+
+const reviewAuthor = (login: string | null, teammates: TeammateMap): MorningReviewAuthor => {
+  if (!login) return {
+    login: null, displayName: null, classification: 'unknown', suggestedSection: null,
+    evidence: { source: 'author-unavailable', matches: 0 },
+  }
+  if (teammates.status !== 'available') return {
+    login, displayName: `@${login}`, classification: 'unavailable', suggestedSection: null,
+    evidence: { source: 'teammate-map-unavailable', matches: 0 },
+  }
+  const matches = teammates.entries.filter((entry) => entry.github?.toLowerCase() === login.toLowerCase())
+  if (matches.length > 1) return {
+    login, displayName: null, classification: 'ambiguous', suggestedSection: null,
+    evidence: { source: 'conflicting-map-matches', matches: matches.length },
+  }
+  if (matches.length === 1) return {
+    login, displayName: matches[0].nickname, classification: 'team', suggestedSection: 'Team Reviews',
+    evidence: { source: 'local-teammate-map', matches: 1 },
+  }
+  return {
+    login, displayName: `@${login}`, classification: 'external', suggestedSection: 'External Reviews',
+    evidence: { source: 'valid-map-no-match', matches: 0 },
+  }
+}
+
+const suggestedReviewTask = (title: string, url: string, author: MorningReviewAuthor): MorningSuggestedTask => {
+  const ticketMatches = [...title.matchAll(/\b([A-Z][A-Z0-9]+-\d+)\b/g)].map((match) => match[1])
+  const tickets = [...new Set(ticketMatches)]
+  const ticket = tickets.length === 1 ? tickets[0] : undefined
+  const displayName = author.displayName ?? (author.login ? `@${author.login}` : 'unknown author')
+  const outcome = `Review ${displayName}'s PR: ${title}`
+  return {
+    section: author.suggestedSection,
+    outcome,
+    outcomeLength: outcome.length,
+    outcomeTruncated: false,
+    metadata: {
+      ...(ticket ? { ticket, jira_url: `https://lightspeedhq.atlassian.net/browse/${ticket}` } : {}),
+      pr_url: url,
+      ...(author.login ? { pr_author: author.login } : {}),
+    },
+    classification: author,
+  }
+}
+
 const pullRequestCurrent = async (runner: EvidenceRunner, cwd: string, item: GithubItem): Promise<PullRequestCurrent> => {
   try {
     const response = await githubRequest(runner, cwd, [
       'api', `repos/${item.owner}/${item.repo}/pulls/${item.number}`,
-      '--jq', '{title, state, draft, head: {sha: .head.sha}, requested_reviewers: [.requested_reviewers[].login], requested_teams: [.requested_teams[].slug]}',
+      '--jq', '{title, user: .user.login, state, draft, head: {sha: .head.sha}, requested_reviewers: [.requested_reviewers[].login], requested_teams: [.requested_teams[].slug]}',
     ])
     const data = parseJson(response.stdout)
     if (
@@ -558,6 +777,7 @@ const pullRequestCurrent = async (runner: EvidenceRunner, cwd: string, item: Git
     return {
       status: 'available' as const,
       title: data.title,
+      authorLogin: typeof data.user === 'string' && /^[A-Za-z0-9-]{1,39}$/.test(data.user) ? data.user : null,
       state: bounded(data.state, 30),
       isDraft: data.draft,
       headRefOid: bounded(data.head.sha, 80),
@@ -670,6 +890,7 @@ const currentPullRequestCandidates = async (
   const shortlist = currentRequests.slice(0, limit)
   const evidenced = await mapConcurrent(shortlist, async ({ item, result }) => ({ item, result, evidence: await pullRequestReviewEvidence(runner, cwd, item, result.headRefOid, login) }))
   const evidenceByUrl = new Map(evidenced.map(({ item, evidence }) => [item.url, evidence]))
+  const teammates = currentRequests.length ? await readTeammateMap(cwd) : { status: 'unavailable' as const }
   const candidates = currentRequests.map(({ item, result }): Candidate => ({
     id: prCandidateId(item),
     kind: 'review-request',
@@ -677,9 +898,11 @@ const currentPullRequestCandidates = async (
     categorySource: 'not-a-journal-heading',
     text: result.title,
     selectable: true,
+    suggestedTask: suggestedReviewTask(result.title, item.url, reviewAuthor(result.authorLogin, teammates)),
     current: {
       url: item.url, state: result.state, isDraft: result.isDraft, headRefOid: result.headRefOid,
       checksAndReviews: evidenceByUrl.get(item.url) ?? { status: 'skipped', reason: 'not-shortlisted' },
+      author: reviewAuthor(result.authorLogin, teammates),
     },
   }))
   const capReached = searchItems.length >= MAX_SEARCH_ITEMS
@@ -750,6 +973,106 @@ const batchTickets = async (runner: EvidenceRunner, cwd: string, keys: string[])
   } catch (error) { return { status: 'unavailable', reason: reasonFor(error), items: [], observed: 0 } }
 }
 
+type AssignedJiraResult = {
+  status: EvidenceStatus
+  reason?: string
+  items: MorningTicket[]
+  observed: number
+  invalid: number
+  duplicate: number
+  complete: boolean
+}
+
+const jiraEntries = (parsed: unknown): { entries: unknown[]; explicitlyPartial: boolean } | null => {
+  if (Array.isArray(parsed)) return { entries: parsed, explicitlyPartial: false }
+  if (!isObject(parsed)) return null
+  const entries = Array.isArray(parsed.issues) ? parsed.issues
+    : Array.isArray(parsed.workItems) ? parsed.workItems : null
+  if (!entries) return null
+  const reportedTotal = [parsed.total, parsed.totalCount, parsed.total_count].find((value) => typeof value === 'number' && Number.isSafeInteger(value))
+  const hasNextPage = typeof parsed.nextPageToken === 'string' && parsed.nextPageToken.length > 0
+  const explicitlyPartial = parsed.isLast === false || parsed.hasMore === true || parsed.partial === true || hasNextPage ||
+    (typeof reportedTotal === 'number' && reportedTotal !== entries.length)
+  return { entries, explicitlyPartial }
+}
+
+const parseJiraTicket = (value: unknown): MorningTicket | null => {
+  if (!isObject(value)) return null
+  const fields = isObject(value.fields) ? value.fields : value
+  const key = typeof value.key === 'string' ? value.key.toUpperCase() : ''
+  const statusValue = fields.status
+  const statusName = isObject(statusValue) ? statusValue.name : statusValue
+  if (!TICKET_KEY.test(key) || typeof fields.summary !== 'string' || !fields.summary.trim() ||
+    typeof statusName !== 'string' || !statusName.trim()) return null
+  return { key, summary: fields.summary, status: compactText(statusName) }
+}
+
+const discoverAssignedJira = async (runner: EvidenceRunner, cwd: string): Promise<AssignedJiraResult> => {
+  try {
+    const response = await runRead(runner, 'acli', [
+      'jira', 'workitem', 'search', '--jql', ASSIGNED_JIRA_QUERY,
+      '--paginate', '--fields', 'key,summary,status', '--json',
+    ], cwd)
+    const parsed = jiraEntries(parseJson(response.stdout))
+    if (!parsed) return { status: 'unavailable', reason: 'invalid-response', items: [], observed: 0, invalid: 0, duplicate: 0, complete: false }
+    const { entries, explicitlyPartial } = parsed
+    const byKey = new Map<string, MorningTicket>()
+    let invalid = 0
+    let duplicate = 0
+    for (const entry of entries) {
+      const ticket = parseJiraTicket(entry)
+      if (!ticket) { invalid += 1; continue }
+      if (byKey.has(ticket.key)) { duplicate += 1; continue }
+      byKey.set(ticket.key, ticket)
+    }
+    const complete = invalid === 0 && duplicate === 0 && !explicitlyPartial
+    return {
+      status: complete ? 'available' : 'partial',
+      ...(!complete ? { reason: invalid ? 'invalid-records' : duplicate ? 'duplicate-records' : 'response-incomplete' } : {}),
+      items: [...byKey.values()].sort((left, right) => left.key.localeCompare(right.key)),
+      observed: entries.length, invalid, duplicate, complete,
+    }
+  } catch (error) {
+    return { status: 'unavailable', reason: reasonFor(error), items: [], observed: 0, invalid: 0, duplicate: 0, complete: false }
+  }
+}
+
+const jiraCandidateId = (key: string): string => `jira~${key}`
+
+const directJiraDetail = async (runner: EvidenceRunner, cwd: string, key: string): Promise<{
+  detail: Extract<MorningDetail, { type: 'jira-assigned' }>
+  status: EvidenceStatus
+  reason?: string
+}> => {
+  try {
+    const response = await runRead(runner, 'acli', [
+      'jira', 'workitem', 'view', key, '--fields', 'key,summary,status', '--json',
+    ], cwd)
+    const raw = parseJson(response.stdout)
+    const ticket = parseJiraTicket(raw)
+    if (!ticket || ticket.key !== key) {
+      return {
+        status: 'unavailable', reason: 'invalid-response',
+        detail: { type: 'jira-assigned', status: 'unavailable', id: jiraCandidateId(key), reason: 'invalid-response', tickets: [] },
+      }
+    }
+    return {
+      status: 'available',
+      detail: {
+        type: 'jira-assigned', status: 'available', id: jiraCandidateId(key), text: ticket.summary,
+        key: ticket.key, externalStatus: ticket.status, category: null, categorySource: 'not-a-journal-heading',
+        metadata: { ticket: ticket.key, jiraUrl: `https://lightspeedhq.atlassian.net/browse/${ticket.key}` }, tickets: [],
+      },
+    }
+  } catch (error) {
+    const reason = reasonFor(error)
+    return {
+      status: 'unavailable', reason,
+      detail: { type: 'jira-assigned', status: 'unavailable', id: jiraCandidateId(key), reason, tickets: [] },
+    }
+  }
+}
+
 const collectGithub = async (runner: EvidenceRunner, cwd: string): Promise<GithubIdentity> => {
   try {
     const response = await githubRequest(runner, cwd, ['api', 'user', '--jq', '.login'])
@@ -764,20 +1087,37 @@ const collectGithub = async (runner: EvidenceRunner, cwd: string): Promise<Githu
   } catch (error) { return { status: 'unavailable' as const, reason: reasonFor(error), login: null } }
 }
 
-const selectCandidates = (local: Candidate[], reviews: Candidate[], limit: number): Candidate[] => {
-  if (limit === 1) return reviews.length ? [reviews[0]] : local.slice(0, 1)
-  const reviewSlots = Math.min(reviews.length, Math.max(1, Math.floor(limit / 2)))
-  const localSlots = Math.min(local.length, limit - reviewSlots)
-  const selected = [...local.slice(0, localSlots), ...reviews.slice(0, reviewSlots)]
-  const remaining = [...local.slice(localSlots), ...reviews.slice(reviewSlots)]
-  for (const item of remaining) {
-    if (selected.length >= limit) break
-    selected.push(item)
+const selectCandidates = (local: Candidate[], reviews: Candidate[], jira: Candidate[], limit: number): Candidate[] => {
+  const groups = [local, reviews, jira]
+  const positions = [0, 0, 0]
+  const selected: Candidate[] = []
+  // Keep the historical PR-first choice at limit one, then rotate among all
+  // populated sources so one source cannot consume every overview slot.
+  const order = [1, 0, 2]
+  let cursor = 0
+  while (selected.length < limit && groups.some((group, index) => positions[index] < group.length)) {
+    let found = false
+    for (let attempt = 0; attempt < order.length; attempt += 1) {
+      const source = order[(cursor + attempt) % order.length]
+      if (positions[source] >= groups[source].length) continue
+      selected.push(groups[source][positions[source]++])
+      cursor = (cursor + attempt + 1) % order.length
+      found = true
+      break
+    }
+    if (!found) break
   }
   return selected
 }
 
 const localSourcesForDate = async (cwd: string, journalDir: string, date: string) => {
+  const backlog = readJournalBacklog(cwd)
+  const parkedIds = new Set(backlog.tasks.map((entry) => entry.task.id))
+  const backlogTickets = new Set(backlog.tasks.flatMap(({ task }) => {
+    const fromUrl = task.jira_url?.match(/\/browse\/([A-Z][A-Z0-9]+-\d+)\/?$/i)?.[1]
+    const key = task.ticket ?? fromUrl
+    return key && TICKET_KEY.test(key) ? [key.toUpperCase()] : []
+  }))
   const names = await fs.readdir(journalDir).catch(() => [] as string[])
   const previousDates = names.filter((name) => /^\d{4}-\d{2}-\d{2}\.md$/.test(name))
     .map((name) => name.slice(0, 10)).filter((entry) => validDate(entry) && entry < date).sort()
@@ -785,17 +1125,24 @@ const localSourcesForDate = async (cwd: string, journalDir: string, date: string
   const [today, previous] = await Promise.all([
     localCandidates(journalDir, cwd, `${date}.draft.md`, date, 'today'),
     previousDate
-      ? localCandidates(journalDir, cwd, `${previousDate}.md`, previousDate, 'carry')
-      : Promise.resolve({ candidates: [], completedTaskIds: [], completedFingerprints: [], status: 'missing' as const }),
+       ? localCandidates(journalDir, cwd, `${previousDate}.md`, previousDate, 'carry')
+       : Promise.resolve({ candidates: [], completedTaskIds: [], completedFingerprints: [], taskIds: [], followUpOf: [], status: 'missing' as const }),
   ])
   const completedToday = new Set(today.completedTaskIds)
   const completedFingerprints = new Set(today.completedFingerprints)
   const byTask = new Map<string, Candidate>()
-  for (const candidate of [...previous.candidates.filter((item) =>
-    !completedToday.has(item.source?.taskId ?? '') && !completedFingerprints.has(hash(`${item.category}\n${item.text}`))), ...today.candidates]) {
+  const todayIds = new Set(today.taskIds)
+  const todayLineage = new Set(today.followUpOf)
+  for (const candidate of [...previous.candidates.filter((item) => {
+    const sourceId = item.source?.taskId ?? ''
+    if (item.kind === 'follow-up') return !todayIds.has(sourceId) && !todayLineage.has(sourceId)
+    return !completedToday.has(sourceId) && !completedFingerprints.has(hash(`${item.category}\n${item.text}`))
+  }), ...today.candidates]) {
     byTask.set(candidate.source?.taskId ?? candidate.id, candidate)
   }
-  return { today, previous, previousDate: previousDate ?? null, candidates: [...byTask.values()] }
+  const candidates = [...byTask.values()].filter((candidate) =>
+    !(candidate.source?.taskId && parkedIds.has(candidate.source.taskId) && ['carry', 'today', 'follow-up'].includes(candidate.kind)))
+  return { today, previous, previousDate: previousDate ?? null, candidates, backlogCount: backlog.tasks.length, backlogTickets }
 }
 
 const resolveLocalDetail = async (cwd: string, journalDir: string, date: string, id: string) => {
@@ -822,7 +1169,20 @@ const unsupportedTicketRanges = (candidates: Candidate[]): number => candidates.
   return total
 }, 0)
 
-const ticketCoverage = (evidence: TicketEvidenceResult, requested: number, unsupportedRanges = 0): MorningJiraCoverage => ({
+const skippedAssignedJira = (reason: string): MorningJiraAssignedCoverage => ({
+  status: 'skipped', query: ASSIGNED_JIRA_QUERY, source: 'acli jira workitem search --paginate',
+  identityProvenance: 'currentUser() Jira query', observed: 0, unique: 0, shown: 0, omitted: 0,
+  invalid: 0, duplicate: 0, complete: false, paginated: false, reason,
+})
+
+const ticketCoverage = (
+  evidence: TicketEvidenceResult,
+  requested: number,
+  unsupportedRanges = 0,
+  assigned: MorningJiraAssignedCoverage = skippedAssignedJira('not-requested'),
+  directDetail?: MorningJiraCoverage['directDetail'],
+  reusedAssigned = 0,
+): MorningJiraCoverage => ({
   status: evidence.status,
   ...('reason' in evidence && evidence.reason ? { reason: evidence.reason } : {}),
   requested: Math.min(requested, MAX_TICKET_KEYS),
@@ -831,6 +1191,9 @@ const ticketCoverage = (evidence: TicketEvidenceResult, requested: number, unsup
   returned: evidence.items.length,
   notReturned: 'notReturned' in evidence ? evidence.notReturned ?? 0 : 0,
   unsupportedRanges,
+  reusedAssigned,
+  assigned,
+  ...(directDetail ? { directDetail } : {}),
 })
 
 const localCoverage = (today: LocalRead, previous: LocalRead, previousDate: string | null): MorningLocalCoverage => ({
@@ -888,6 +1251,9 @@ const directPullRequestDetail = async (
     detail: { type: 'pull-request', id: prCandidateId(item), status: 'unavailable', reason: current.reason, url: item.url },
     requestBudget: { githubUser: 1, githubSearchPages: 0, githubCurrentPullRequestMetadata: 1, githubShortlistedChecksAndReviews: 0 },
   }
+  const teammates = await readTeammateMap(cwd)
+  const author = reviewAuthor(current.authorLogin, teammates)
+  const suggestedTask = suggestedReviewTask(current.title, item.url, author)
   const assignmentCurrent = current.state.toLowerCase() === 'open' && current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login.toLowerCase())
   const checksAndReviews = assignmentCurrent
     ? await pullRequestReviewEvidence(runner, cwd, item, current.headRefOid, login)
@@ -902,7 +1268,7 @@ const directPullRequestDetail = async (
     detail: {
       type: 'pull-request', id: prCandidateId(item), status: 'available', text: current.title, url: item.url,
       state: current.state, isDraft: current.isDraft, headRefOid: current.headRefOid,
-      requestedReviewer: assignmentCurrent, category: null, categorySource: 'not-a-journal-heading',
+      requestedReviewer: assignmentCurrent, author, suggestedTask, category: null, categorySource: 'not-a-journal-heading',
       checksAndReviews,
     },
     requestBudget: { githubUser: 1, githubSearchPages: 0, githubCurrentPullRequestMetadata: 1, githubShortlistedChecksAndReviews: assignmentCurrent ? 2 : 0 },
@@ -917,7 +1283,44 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
   const date = args.date ?? journalDate(now, 'America/Toronto')
   const observedAt = now.toISOString()
   const cwd = await fs.realpath(path.resolve(options.cwd ?? process.cwd()))
+  const backlog = readJournalBacklog(cwd)
+  const backlogSummary = { available: backlog.tasks.length > 0, count: backlog.tasks.length, deferredAssignedCount: 0 }
   const runner = limitRunnerConcurrency(options.runner ?? defaultRunner, MAX_CONCURRENCY)
+  const jiraDetailKey = args.detail?.match(/^jira~([A-Z][A-Z0-9]+-\d+)$/)?.[1] ?? null
+  if (jiraDetailKey) {
+    const result = args.offline
+      ? {
+          status: 'skipped' as const, reason: 'offline',
+          detail: { type: 'jira-assigned' as const, status: 'skipped' as const, id: jiraCandidateId(jiraDetailKey), reason: 'offline', tickets: args.tickets },
+        }
+      : await directJiraDetail(runner, cwd, jiraDetailKey)
+    const assigned = skippedAssignedJira('detail-mode')
+    const ticketEvidence: TicketEvidenceResult = { status: 'skipped', reason: 'direct-detail-only', items: [], observed: 0 }
+    return {
+      view: 'detail', version: 1, mode: 'morning', date, observedAt, backlog: backlogSummary, candidates: [],
+      counts: { local: 0, reviewRequests: 0, linkedPullRequests: 0, tickets: 0, shown: 0, omitted: 0, omittedLocal: 0, omittedReviewRequests: 0 },
+      coverage: {
+        local: { todayDraft: 'skipped', latestCompleted: 'skipped', latestCompletedDate: null, reason: 'jira-detail-mode' },
+        github: githubCoverage('skipped', 'jira-detail-mode', 'jira-detail-mode'),
+        jira: ticketCoverage(ticketEvidence, 0, 0, assigned, {
+          status: result.status, requested: args.offline ? 0 : 1,
+          returned: result.status === 'available' ? 1 : 0,
+          ...('reason' in result && result.reason ? { reason: result.reason } : {}),
+        }),
+        slack: { status: 'not-requested', reason: 'not-requested' },
+      },
+      evidence: { tickets: result.detail.status === 'available' ? [{ key: result.detail.key, summary: result.detail.text, status: result.detail.externalStatus }] : [], linkedPullRequests: [] },
+      freshness: { externalEvidenceObservedAt: observedAt },
+      requestBudget: {
+        githubUser: 0, githubSearchPages: 0, githubCurrentPullRequestMetadata: 0, githubShortlistedChecksAndReviews: 0,
+        jiraBatchSearch: 0, assignedJiraSearch: 0, directJiraDetail: args.offline ? 0 : 1,
+        concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
+      },
+      detail: { ...result.detail, tickets: args.tickets },
+      ...(args.tickets.length ? { suppliedTickets: args.tickets } : {}),
+      stats: { durationMs: Math.max(0, Date.now() - started) },
+    }
+  }
   const requestedJournalDir = path.resolve(cwd, options.journalDir ?? path.join(cwd, 'content', 'journal'))
   const journalDir = args.ticketsOnly ? null : await canonicalJournalDir(cwd, requestedJournalDir)
   const skippedLocal: MorningLocalCoverage = { todayDraft: 'skipped', latestCompleted: 'skipped', latestCompletedDate: null, reason: 'tickets-only' }
@@ -926,7 +1329,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
   if (args.ticketsOnly) {
     const ticketEvidence = await ticketResult(runner, cwd, args.tickets, args.offline)
     return {
-      view: 'tickets-only', version: 1, mode: 'morning', date, observedAt, candidates: [],
+      view: 'tickets-only', version: 1, mode: 'morning', date, observedAt, backlog: backlogSummary, candidates: [],
       counts: { local: 0, reviewRequests: 0, linkedPullRequests: 0, tickets: args.tickets.length, shown: 0, omitted: 0, omittedLocal: 0, omittedReviewRequests: 0 },
       coverage: {
         local: skippedLocal,
@@ -939,6 +1342,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
       requestBudget: {
         githubUser: 0, githubSearchPages: 0, githubCurrentPullRequestMetadata: 0, githubShortlistedChecksAndReviews: 0,
         jiraBatchSearch: !args.offline ? Number(args.tickets.length > 0) : 0,
+        assignedJiraSearch: 0, directJiraDetail: 0,
         concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
       },
       suppliedTickets: args.tickets,
@@ -959,7 +1363,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
       const keys = ticketKeysForCandidates(detailCandidates, args.tickets)
       const ticketEvidence = await ticketResult(runner, cwd, keys, args.offline)
       return {
-        view: 'detail', version: 1, mode: 'morning', date, observedAt, candidates: [],
+        view: 'detail', version: 1, mode: 'morning', date, observedAt, backlog: backlogSummary, candidates: [],
         counts: { local: 0, reviewRequests: 0, linkedPullRequests: 0, tickets: keys.length, shown: 0, omitted: 0, omittedLocal: 0, omittedReviewRequests: 0 },
         coverage: {
           local: { todayDraft: 'skipped', latestCompleted: 'skipped', latestCompletedDate: null, reason: 'detail-mode' },
@@ -970,9 +1374,10 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
         evidence: { tickets: ticketEvidence.items, linkedPullRequests: [] },
         freshness: { externalEvidenceObservedAt: observedAt },
         requestBudget: {
-          ...prDetail.requestBudget,
-          jiraBatchSearch: keys.length && !args.offline ? 1 : 0,
-          concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
+           ...prDetail.requestBudget,
+           jiraBatchSearch: keys.length && !args.offline ? 1 : 0,
+           assignedJiraSearch: 0, directJiraDetail: 0,
+           concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
         },
         detail: { ...prDetail.detail, tickets: args.tickets },
         ...(args.tickets.length ? { suppliedTickets: args.tickets } : {}),
@@ -985,7 +1390,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
     const keys = ticketKeysForCandidates(selected ? [selected] : [], args.tickets)
     const ticketEvidence = await ticketResult(runner, cwd, keys, args.offline)
     return {
-      view: 'detail', version: 1, mode: 'morning', date, observedAt, candidates: [],
+        view: 'detail', version: 1, mode: 'morning', date, observedAt, backlog: backlogSummary, candidates: [],
       counts: { local: selected ? 1 : 0, reviewRequests: 0, linkedPullRequests: 0, tickets: keys.length, shown: 0, omitted: 0, omittedLocal: 0, omittedReviewRequests: 0 },
       coverage: {
         local: localCoverage(sources.sources.today, sources.sources.previous, sources.sources.previousDate),
@@ -998,13 +1403,18 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
       requestBudget: {
         githubUser: 0, githubSearchPages: 0, githubCurrentPullRequestMetadata: 0, githubShortlistedChecksAndReviews: 0,
         jiraBatchSearch: keys.length && !args.offline ? 1 : 0,
+        assignedJiraSearch: 0, directJiraDetail: 0,
         concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
       },
       detail: selected ? {
         type: 'local', status: 'available', id: selected.id, text: selected.text, category: selected.category,
         categorySource: selected.categorySource,
         selectable: selected.selectable, ...(selected.selectionReason ? { selectionReason: selected.selectionReason } : {}),
-         source: selected.source ?? null, metadata: selected.metadata ?? null, tickets: args.tickets,
+          source: selected.source ?? null, metadata: selected.metadata ?? null,
+          ...(selected.repo ? { repo: selected.repo } : {}),
+          context: selected.context ?? null, nextAction: selected.nextAction ?? null, followUpOf: selected.followUpOf ?? null,
+          activityProvenance: selected.activityProvenance ?? null, contextRole: selected.contextRole ?? null,
+          tickets: args.tickets,
          updates: selected.updates ?? [],
       } : { type: 'candidate-not-found', status: 'unavailable', id: args.detail, reason: 'candidate-not-found', tickets: args.tickets },
       ...(args.tickets.length ? { suppliedTickets: args.tickets } : {}),
@@ -1014,7 +1424,10 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
 
   const sources = await localSourcesForDate(cwd, journalDir!, date)
   const local = sources.candidates
-  const github: GithubIdentity = args.offline ? { status: 'skipped', reason: 'offline', login: null } : await collectGithub(runner, cwd)
+  const [github, assignedJira] = args.offline
+    ? [{ status: 'skipped', reason: 'offline', login: null } as GithubIdentity,
+      { status: 'skipped', reason: 'offline', items: [], observed: 0, invalid: 0, duplicate: 0, complete: false } as AssignedJiraResult]
+    : await Promise.all([collectGithub(runner, cwd), discoverAssignedJira(runner, cwd)])
   const emptyRequests = {
     candidates: [] as Candidate[], coverage: skippedCoverage(args.offline ? 'offline' : 'github-user-unavailable'), detailReads: 0,
     searchPages: 0, searchItems: 0, searchTotalCount: null as number | null, incompleteResults: null as boolean | null,
@@ -1023,6 +1436,14 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
   const requested = !args.offline && github.login
     ? await currentPullRequestCandidates(runner, cwd, github.login, args.limit)
     : emptyRequests
+
+  const deferredAssignedCount = assignedJira.items.filter((ticket) => sources.backlogTickets.has(ticket.key.toUpperCase())).length
+  const assignedCandidates: Candidate[] = assignedJira.items.filter((ticket) => !sources.backlogTickets.has(ticket.key.toUpperCase())).map((ticket) => ({
+    id: jiraCandidateId(ticket.key), kind: 'jira-assigned', category: null,
+    categorySource: 'not-a-journal-heading', text: ticket.summary, selectable: true,
+    externalStatus: ticket.status,
+    metadata: { ticket: ticket.key, jiraUrl: `https://lightspeedhq.atlassian.net/browse/${ticket.key}` },
+  }))
 
   const referencedPrs = new Map<string, NonNullable<ReturnType<typeof validPrUrl>>>()
   for (const candidate of local) {
@@ -1033,7 +1454,13 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
     }
   }
   const ticketKeys = ticketKeysForCandidates([...local, ...requested.candidates], args.tickets)
-  const ticketEvidence = await ticketResult(runner, cwd, ticketKeys, args.offline)
+  const assignedKeys = new Set(assignedJira.items.map((ticket) => ticket.key))
+  const hydrationKeys = ticketKeys.filter((key) => !assignedKeys.has(key))
+  const ticketEvidence = await ticketResult(runner, cwd, hydrationKeys, args.offline)
+  const reusedAssignedTickets = assignedJira.items
+    .filter((ticket) => ticketKeys.includes(ticket.key))
+    .map((ticket) => ({ key: ticket.key, summary: bounded(ticket.summary, 160), status: bounded(ticket.status, 50) }))
+  const evidenceTickets = [...ticketEvidence.items, ...reusedAssignedTickets]
   const linkedPullRequests = new Map<string, PullRequestCurrent>()
   let linkedPullRequestReads = 0
   if (!args.offline && github.login) {
@@ -1047,7 +1474,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
     for (const item of results) linkedPullRequests.set(item.url, item.result)
   }
 
-  const selectedCandidates = selectCandidates(local, requested.candidates, args.limit)
+  const selectedCandidates = selectCandidates(local, requested.candidates, assignedCandidates, args.limit)
   const candidates: MorningPacketCandidate[] = selectedCandidates.map((candidate) => ({
     id: candidate.id, kind: candidate.kind, category: candidate.category, categorySource: candidate.categorySource,
     selectable: candidate.selectable, ...(candidate.selectionReason ? { selectionReason: candidate.selectionReason } : {}),
@@ -1055,6 +1482,24 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
     truncated: candidate.text.length > MAX_CANDIDATE_TEXT,
     ...(candidate.source ? { source: candidate.source } : {}),
     ...(candidate.metadata ? { metadata: candidate.metadata } : {}),
+    ...(candidate.repo ? { repo: candidate.repo } : {}),
+    ...(candidate.context ? { context: {
+      text: bounded(candidate.context, MAX_PROGRESS_TEXT), textLength: candidate.context.length,
+      truncated: candidate.context.length > MAX_PROGRESS_TEXT,
+    } } : {}),
+    ...(candidate.nextAction ? { nextAction: {
+      text: bounded(candidate.nextAction.text, MAX_PROGRESS_TEXT), textLength: candidate.nextAction.text.length,
+      truncated: candidate.nextAction.text.length > MAX_PROGRESS_TEXT,
+      ...(candidate.nextAction.section ? { section: bounded(candidate.nextAction.section, 100) } : {}),
+      ...(candidate.nextAction.context ? {
+        context: bounded(candidate.nextAction.context, MAX_PROGRESS_TEXT), contextLength: candidate.nextAction.context.length,
+        contextTruncated: candidate.nextAction.context.length > MAX_PROGRESS_TEXT,
+      } : {}),
+    } } : {}),
+    ...(candidate.followUpOf ? { followUpOf: candidate.followUpOf } : {}),
+    ...(candidate.activityDate ? { activityDate: candidate.activityDate } : {}),
+    ...(candidate.activityProvenance ? { activityProvenance: candidate.activityProvenance } : {}),
+    ...(candidate.contextRole ? { contextRole: candidate.contextRole } : {}),
     ...(candidate.updates?.length ? {
       updates: candidate.updates.slice(0, MAX_PROGRESS_UPDATES).map((update) => ({
         ...update,
@@ -1068,11 +1513,20 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
       } : {}),
     } : {}),
     ...(candidate.current ? { current: candidate.current } : {}),
+    ...(candidate.externalStatus ? { externalStatus: candidate.externalStatus } : {}),
+    ...(candidate.suggestedTask ? { suggestedTask: {
+      ...candidate.suggestedTask,
+      outcome: bounded(candidate.suggestedTask.outcome, MAX_CANDIDATE_TEXT),
+      outcomeLength: candidate.suggestedTask.outcome.length,
+      outcomeTruncated: candidate.suggestedTask.outcome.length > MAX_CANDIDATE_TEXT,
+    } } : {}),
   }))
-  const shownLocal = selectedCandidates.filter((candidate) => candidate.kind !== 'review-request').length
+  const shownLocal = selectedCandidates.filter((candidate) => candidate.kind !== 'review-request' && candidate.kind !== 'jira-assigned').length
   const shownReviews = selectedCandidates.filter((candidate) => candidate.kind === 'review-request').length
+  const shownAssigned = selectedCandidates.filter((candidate) => candidate.kind === 'jira-assigned').length
   const omittedLocal = Math.max(0, local.length - shownLocal)
   const omittedReviewRequests = Math.max(0, requested.candidates.length - shownReviews)
+  const omittedAssigned = Math.max(0, assignedJira.items.length - shownAssigned - deferredAssignedCount)
   const reviewEvidenceUnavailable = requested.candidates.filter((candidate) => {
     const evidence = candidate.current?.checksAndReviews
     return isObject(evidence) && evidence.status === 'unavailable'
@@ -1086,10 +1540,12 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
     ? requested.coverage
     : { ...requested.coverage, duplicateItems: requested.duplicateSearchItems }
   return {
-    view: 'overview', version: 1, mode: 'morning', date, observedAt, candidates,
+    view: 'overview', version: 1, mode: 'morning', date, observedAt,
+    backlog: { available: sources.backlogCount > 0, count: sources.backlogCount, deferredAssignedCount }, candidates,
     counts: {
       local: local.length, reviewRequests: requested.coverage.observed, linkedPullRequests: referencedPrs.size,
-      tickets: ticketKeys.length, shown: candidates.length, omitted: omittedLocal + omittedReviewRequests,
+      tickets: ticketKeys.length + assignedJira.items.filter((ticket) => !ticketKeys.includes(ticket.key)).length,
+      assignedTickets: assignedJira.items.length, shown: candidates.length, omitted: omittedLocal + omittedReviewRequests + omittedAssigned,
       omittedLocal, omittedReviewRequests,
     },
     coverage: {
@@ -1105,16 +1561,26 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
         linkedPullRequestStates: linkedPullRequests.size, linkedPullRequestUnavailable,
         linkedPullRequestsOmitted: Math.max(0, referencedPrs.size - MAX_PR_URLS),
       },
-      jira: ticketCoverage(ticketEvidence, ticketKeys.length, unsupportedTicketRanges([...local, ...requested.candidates])),
+      jira: ticketCoverage(ticketEvidence, hydrationKeys.length, unsupportedTicketRanges([...local, ...requested.candidates]), {
+        status: assignedJira.status, query: ASSIGNED_JIRA_QUERY,
+        source: 'acli jira workitem search --paginate', identityProvenance: 'currentUser() Jira query',
+        observed: assignedJira.observed, unique: assignedJira.items.length, shown: shownAssigned, omitted: omittedAssigned, deferred: deferredAssignedCount,
+        invalid: assignedJira.invalid, duplicate: assignedJira.duplicate, complete: assignedJira.complete,
+        paginated: !args.offline, ...(assignedJira.reason ? { reason: assignedJira.reason } : {}),
+      }, undefined, ticketKeys.length - hydrationKeys.length),
       slack: { status: 'not-requested', reason: 'not-requested' },
     },
-    evidence: { tickets: ticketEvidence.items, linkedPullRequests: [...linkedPullRequests].map(([url, current]) => ({ url, current })) },
+    evidence: { tickets: evidenceTickets, linkedPullRequests: [...linkedPullRequests].map(([url, current]) => ({ url, current })) },
+    assignedTicketIndex: assignedJira.items.map(({ key }) => ({
+      key, id: jiraCandidateId(key), deferred: sources.backlogTickets.has(key.toUpperCase()),
+    })),
     freshness: { localDraftDate: sources.today.date ?? null, latestCompletedDate: sources.previousDate, externalEvidenceObservedAt: observedAt },
     requestBudget: {
       githubUser: args.offline ? 0 : 1, githubSearchPages: requested.searchPages,
       githubCurrentPullRequestMetadata: requested.metadataReads + linkedPullRequestReads,
       githubShortlistedChecksAndReviews: requested.detailReads * 2,
-      jiraBatchSearch: ticketKeys.length && !args.offline ? 1 : 0,
+      jiraBatchSearch: hydrationKeys.length && !args.offline ? 1 : 0,
+      assignedJiraSearch: args.offline ? 0 : 1, directJiraDetail: 0,
       concurrencyLimit: MAX_CONCURRENCY, timeoutMs: COMMAND_TIMEOUT_MS,
     },
     stats: { durationMs: Math.max(0, Date.now() - started) },
@@ -1124,7 +1590,7 @@ export const collectJournalMorning = async (options: MorningOptions = {}): Promi
 export const journalMorningCli = async (args: string[] = process.argv.slice(2)): Promise<void> => {
   const parsed = parseMorningArguments(args)
   if (parsed.help) {
-    console.log('Usage: journal:prepare --morning [--offline] [--date YYYY-MM-DD] [--limit 1..25] [--detail CANDIDATE_ID] [--ticket KEY ...] [--tickets-only]\n--tickets-only requires --ticket and skips local/GitHub reads.\nPR detail IDs use pr~OWNER~REPO~NUMBER.\nRead-only: emits one compact JSON object and writes no files.')
+    console.log('Usage: journal:prepare --morning [--offline] [--date YYYY-MM-DD] [--limit 1..25] [--detail CANDIDATE_ID] [--ticket KEY ...] [--tickets-only]\n--tickets-only requires --ticket and skips local/GitHub reads.\nPR detail IDs use pr~OWNER~REPO~NUMBER; assigned Jira detail IDs use jira~KEY.\nRead-only: emits one compact JSON object and writes no files.')
     return
   }
   console.log(JSON.stringify(await collectJournalMorning({ args })))

@@ -5,8 +5,11 @@ import { runJournalPrepare } from './journal-prepare.ts'
 
 test('prepare command accepts only read-only date/offline/help options', () => {
   assert.deepEqual(parsePrepareArguments(['--date', '2026-10-21', '--offline']), {
-    date: '2026-10-21', offline: true, help: false,
+    date: '2026-10-21', offline: true, help: false, view: 'full',
   })
+  assert.equal(parsePrepareArguments(['--view', 'decision']).view, 'decision')
+  assert.throws(() => parsePrepareArguments(['--view', 'compact']), /must be full or decision/)
+  assert.throws(() => parsePrepareArguments(['--view', 'decision', '--view', 'full']), /may be supplied once/)
   assert.throws(() => parsePrepareArguments(['--output', 'packet.json']), /Unknown or duplicate argument/)
   assert.throws(() => parsePrepareArguments(['--repo', 'other']), /Unknown or duplicate argument/)
   assert.throws(() => parsePrepareArguments(['--offline', '--offline']), /Unknown or duplicate argument/)

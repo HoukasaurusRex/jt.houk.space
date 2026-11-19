@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { execFile as nodeExecFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { journalDate } from './journal-date.ts'
+import { assertJournalBacklogTransactionClear } from './journal-transaction-guard.ts'
 import { mergeTaskProgressUpdates, openTaskMetadata, readTaskMetadata } from './journal-tasks.ts'
 import { parseJournalTasks, splitJournal, type JournalTask } from './format-journal-core.ts'
 
@@ -58,6 +59,14 @@ export type JournalEvidencePacketV1 = {
     textTruncated: boolean
     originalTextLength: number
     completed: boolean
+    repo?: string
+    context?: { text: string; truncated: boolean; originalTextLength: number }
+    nextAction?: {
+      text: string; truncated: boolean; originalTextLength: number; section?: string
+      context?: { text: string; truncated: boolean; originalTextLength: number }
+    }
+    followUpOf?: string
+    activityDate: string
     progressUpdates: Array<{ text: string; date?: string; truncated: boolean; originalTextLength: number }>
     progressOmitted: number
   }>
@@ -147,7 +156,72 @@ export type PrepareEvidenceOptions = {
   runner?: EvidenceRunner
 }
 
-export type PrepareArguments = { date: string | null; offline: boolean; help: boolean }
+export type PrepareArguments = { date: string | null; offline: boolean; help: boolean; view: 'full' | 'decision' }
+
+export type JournalDecisionViewV1 = {
+  version: 1
+  view: 'decision'
+  source: { file: string; date: string; label: string; sha256: string }
+  selection: JournalEvidencePacketV1['selection']
+  observedAt: string
+  tasks: Array<{
+    id: string
+    section: string
+    sectionTruncated: boolean
+    originalSectionLength: number
+    outcome: string
+    outcomeTruncated: boolean
+    originalOutcomeLength: number
+    repo?: string
+    checkbox: 'checked' | 'unchecked'
+    status: 'complete' | 'open'
+    context?: { text: string; truncated: boolean; originalTextLength: number }
+    nextAction?: {
+      text: string; truncated: boolean; originalTextLength: number; section?: string
+      context?: { text: string; truncated: boolean; originalTextLength: number }
+    }
+    followUpOf?: string
+    activityDate: string
+    notes: Array<{ text: string; date?: string; dateSource: 'explicit-note-date' | 'containing-journal-entry'; truncated: boolean; originalTextLength: number }>
+    notesOmitted: number
+  }>
+  git: {
+    status: 'available' | 'unavailable'
+    trackedChanges: number
+    untrackedChanges: number
+    staged: boolean
+    unstaged: boolean
+    conflicts: number | null
+    taskChanges: JournalEvidencePacketV1['git']['taskChanges']
+    truncated: boolean
+    omittedBytes?: number
+    omittedTaskChanges?: number
+  }
+  externalEvidence: Array<{
+    source: string
+    route: string
+    key: string
+    observedAt: string
+    status: string
+    reason?: string
+    observation: Record<string, unknown> | 'unknown'
+  }>
+  counts: {
+    tasks: number
+    taskTextTruncated: number
+    sectionTruncated: number
+    taskNotesTruncated: number
+    omittedTaskNotes: number
+    contextTruncated: number
+    nextActionTruncated: number
+    nextActionContextTruncated: number
+    gitTaskChanges: number
+    omittedGitTaskChanges: number
+    externalEvidence: number
+    unavailableExternalEvidence: number
+    skippedExternalEvidence: number
+  }
+}
 
 const validDate = (value: string): boolean => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -159,10 +233,22 @@ export const parsePrepareArguments = (args: string[]): PrepareArguments => {
   let date: string | null = null
   let offline = false
   let help = false
+  let view: 'full' | 'decision' = 'full'
+  let viewSet = false
   for (let index = 0; index < args.length; index += 1) {
     const flag = args[index]
     if (flag === '--help' && !help) { help = true; continue }
     if (flag === '--offline' && !offline) { offline = true; continue }
+    if (flag === '--view') {
+      const value = args[index + 1]
+      if (viewSet || (value !== 'full' && value !== 'decision')) {
+        throw new Error('--view must be full or decision and may be supplied once.')
+      }
+      view = value
+      viewSet = true
+      index += 1
+      continue
+    }
     if (flag === '--date') {
       const value = args[index + 1]
       if (date !== null || !value || value.startsWith('--') || !validDate(value)) {
@@ -172,9 +258,9 @@ export const parsePrepareArguments = (args: string[]): PrepareArguments => {
       index += 1
       continue
     }
-    throw new Error(`Unknown or duplicate argument: ${flag}. Usage: journal:prepare [--date YYYY-MM-DD] [--offline] [--help]`)
+    throw new Error(`Unknown or duplicate argument: ${flag}. Usage: journal:prepare [--date YYYY-MM-DD] [--offline] [--view full|decision] [--help]`)
   }
-  return { date, offline, help }
+  return { date, offline, help, view }
 }
 
 const defaultRunner: EvidenceRunner = async (command, args, options) => {
@@ -365,7 +451,7 @@ const resultForPullRequest = async (
       typeof raw.state !== 'string' || !raw.state.trim() || raw.state.length > 80 ||
       typeof raw.isDraft !== 'boolean' ||
       typeof raw.headRefOid !== 'string' || !raw.headRefOid.trim() || raw.headRefOid.length > 80 ||
-      !owns(raw, 'reviewDecision') || (raw.reviewDecision !== null && (typeof raw.reviewDecision !== 'string' || raw.reviewDecision.length > 80)) ||
+      (owns(raw, 'reviewDecision') && raw.reviewDecision !== null && (typeof raw.reviewDecision !== 'string' || raw.reviewDecision.length > 80)) ||
       !Array.isArray(raw.statusCheckRollup) || !Array.isArray(raw.reviews)
     ) return { ...base, status: 'unavailable', reason: 'invalid-response' }
     const allChecks: Array<{ name: string; status: string; conclusion: string | null; conclusionReported: boolean }> = []
@@ -510,7 +596,7 @@ const collectGitFacts = async (
   selectedFile: string,
   tasks: JournalTask[],
   observedAt: string,
-): Promise<JournalEvidencePacketV1['git']> => {
+): Promise<JournalEvidencePacketV1['git'] & { conflicts: number }> => {
   try {
     const [statusResult, diffResult, cachedResult] = await Promise.all([
       runRead(runner, 'git', ['--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all', '--', selectedFile], cwd),
@@ -520,10 +606,12 @@ const collectGitFacts = async (
     const statusLines = statusResult.stdout.split(/\r?\n/).filter(Boolean)
     let trackedChanges = 0
     let untrackedChanges = 0
+    let conflicts = 0
     for (const line of statusLines) {
       const code = line.slice(0, 2)
       if (code === '??') untrackedChanges += 1
       else trackedChanges += 1
+      if (/[U]/.test(code) || ['AA', 'DD'].includes(code)) conflicts += 1
     }
     const diff = [diffResult.stdout, cachedResult.stdout].filter(Boolean).join('\n')
     const taskChanges: JournalEvidencePacketV1['git']['taskChanges'] = []
@@ -571,6 +659,7 @@ const collectGitFacts = async (
       untrackedChanges,
       stagedChanges: cachedResult.stdout.length > 0,
       unstagedChanges: diffResult.stdout.length > 0,
+      conflicts,
       taskChanges,
       diff: {
         hasChanges: size > 0 || trackedChanges > 0 || untrackedChanges > 0,
@@ -596,6 +685,7 @@ const collectGitFacts = async (
       untrackedChanges: 0,
       stagedChanges: false,
       unstagedChanges: false,
+      conflicts: 0,
       taskChanges: [],
       diff: { hasChanges: false, staged: false, unstaged: false, truncated: false },
     }
@@ -642,7 +732,7 @@ const recommendationsFor = (
   return recommendations
 }
 
-export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {}): Promise<JournalEvidencePacketV1> => {
+const prepareJournalEvidenceDetailed = async (options: PrepareEvidenceOptions = {}): Promise<{ packet: JournalEvidencePacketV1; gitConflicts: number }> => {
   const started = Date.now()
   const args = parsePrepareArguments(options.args ?? [])
   if (args.help) throw new Error('HELP_REQUESTED')
@@ -650,20 +740,30 @@ export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {
   const observedAt = now.toISOString()
   const localToday = journalDate(now, options.timeZone ?? 'America/Toronto')
   const cwd = await fs.realpath(path.resolve(options.cwd ?? process.cwd()))
+  assertJournalBacklogTransactionClear(cwd)
   const journalDir = await canonicalJournalDir(cwd, path.resolve(options.journalDir ?? path.join(cwd, 'content', 'journal')))
   const selected = await selectDraft(journalDir, args.date, localToday)
   const selectedPath = await canonicalDraftPath(journalDir, selected.filePath)
-  const original = await fs.readFile(selectedPath, 'utf8')
+  const originalBytes = await fs.readFile(selectedPath)
+  const original = originalBytes.toString('utf8')
   const { frontmatter, body } = splitJournal(original)
   const parsedTasks = body.trim() ? parseJournalTasks(body, selected.date).tasks : []
   const taskMetadata = readTaskMetadata(frontmatter, selected.date)
-  const tasks = parsedTasks.map((task) => ({
-    ...task,
-    updates: mergeTaskProgressUpdates(
-      (taskMetadata.get(task.id) ?? [...taskMetadata.values()].find((entry) => entry.section === task.section && entry.text === task.text))?.updates,
-      task.updates,
-    ),
-  }))
+  const tasks = parsedTasks.flatMap((task) => {
+    const metadata = taskMetadata.get(task.id) ?? [...taskMetadata.values()].find((entry) => entry.section === task.section && entry.text === task.text)
+    if (metadata?.status === 'on-hold') {
+      if (task.completed) throw new Error(`On-hold task ${task.id} cannot have a checked checkbox.`)
+      return []
+    }
+    return [{
+      ...task,
+      ...(metadata?.context ? { context: metadata.context } : {}),
+      ...(metadata?.next_action ? { next_action: metadata.next_action } : {}),
+      ...(metadata?.follow_up_of ? { follow_up_of: metadata.follow_up_of } : {}),
+      ...(metadata?.repo ? { repo: metadata.repo } : {}),
+      updates: mergeTaskProgressUpdates(metadata?.updates, task.updates),
+    }]
+  })
   const { links, unsupportedRanges } = taskLinks(tasks, frontmatter)
   const runner = options.runner ?? defaultRunner
   const relativeSelectedFile = path.relative(cwd, selectedPath)
@@ -676,7 +776,7 @@ export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {
   const externalReadsPromise = boundedMap(readRequests.slice(0, MAX_UNIQUE_READS), MAX_CONCURRENT_READS, async (request) => request.kind === 'pr'
     ? { kind: 'pr' as const, result: await resultForPullRequest(request.key, observedAt, args.offline, runner, cwd) }
     : { kind: 'ticket' as const, result: await resultForTicket(request.key, observedAt, args.offline, runner, cwd) })
-  const [git, collectedExternalReads] = await Promise.all([
+  const [gitFacts, collectedExternalReads] = await Promise.all([
     collectGitFacts(runner, cwd, relativeSelectedFile, tasks, observedAt),
     externalReadsPromise,
   ])
@@ -712,12 +812,13 @@ export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {
     : Math.min(uniqueTicketKeys.length, Math.max(0, MAX_UNIQUE_READS - uniquePrUrls.length))
   const allPrRefs = links.reduce((sum, link) => sum + link.pullRequests.length, 0)
   const allTicketRefs = links.reduce((sum, link) => sum + link.tickets.length, 0)
-  return {
+  const { conflicts: gitConflicts, ...git } = gitFacts
+  const packet: JournalEvidencePacketV1 = {
     version: 1,
     source: {
       file: relativeSelectedFile,
       date: selected.date,
-      sha256: createHash('sha256').update(original).digest('hex'),
+      sha256: createHash('sha256').update(originalBytes).digest('hex'),
     },
     selection: {
       requestedDate: args.date,
@@ -735,6 +836,22 @@ export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {
       textTruncated: stringTruncated(task.text, MAX_TASK_LENGTH),
       originalTextLength: task.text.length,
       completed: task.completed,
+      ...(task.repo ? { repo: task.repo } : {}),
+      ...(task.context ? { context: {
+        text: bounded(task.context, MAX_PROGRESS_TEXT), truncated: stringTruncated(task.context, MAX_PROGRESS_TEXT),
+        originalTextLength: task.context.length,
+      } } : {}),
+      ...(task.next_action ? { nextAction: {
+        text: bounded(task.next_action.text, MAX_PROGRESS_TEXT), truncated: stringTruncated(task.next_action.text, MAX_PROGRESS_TEXT),
+        originalTextLength: task.next_action.text.length,
+        ...(task.next_action.section ? { section: bounded(task.next_action.section, 100) } : {}),
+        ...(task.next_action.context ? { context: {
+          text: bounded(task.next_action.context, MAX_PROGRESS_TEXT), truncated: stringTruncated(task.next_action.context, MAX_PROGRESS_TEXT),
+          originalTextLength: task.next_action.context.length,
+        } } : {}),
+      } } : {}),
+      ...(task.follow_up_of ? { followUpOf: task.follow_up_of } : {}),
+      activityDate: selected.date,
       progressUpdates: (task.updates ?? []).slice(0, MAX_PROGRESS_UPDATES).map((update) => ({
         ...update,
         text: bounded(update.text, MAX_PROGRESS_TEXT),
@@ -766,15 +883,168 @@ export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {
       durationMs: Math.max(0, Date.now() - started),
     },
   }
+  return { packet, gitConflicts }
 }
 
-export const prepareJournalEvidenceCli = async (args = process.argv.slice(2)): Promise<void> => {
+export const prepareJournalEvidence = async (options: PrepareEvidenceOptions = {}): Promise<JournalEvidencePacketV1> =>
+  (await prepareJournalEvidenceDetailed(options)).packet
+
+const summarizePullRequest = (result: JournalEvidencePacketV1['evidence']['pullRequests'][number]): JournalDecisionViewV1['externalEvidence'][number] => {
+  if (result.status !== 'available' || !result.data) return {
+    source: result.source, route: result.route, key: result.key, observedAt: result.observedAt,
+    status: result.status, ...(result.reason ? { reason: result.reason } : {}), observation: 'unknown',
+  }
+  const data = result.data
+  const checks = data.statusCheckRollup.items
+  const checkSummary = checks.reduce<Record<string, number>>((summary, check) => {
+    const key = `${check.status}/${check.conclusion ?? 'unknown'}`
+    summary[key] = (summary[key] ?? 0) + 1
+    return summary
+  }, {})
+  const latestReview = data.reviews.items.reduce((latest, review) => {
+    if (!review.submittedAt) return latest
+    if (!latest?.submittedAt || Date.parse(review.submittedAt) > Date.parse(latest.submittedAt)) return review
+    return latest
+  }, undefined as (typeof data.reviews.items)[number] | undefined)
+  return {
+    source: result.source, route: result.route, key: result.key, observedAt: result.observedAt,
+    status: result.status,
+    observation: {
+      title: data.title,
+      titleTruncated: data.titleTruncated,
+      originalTitleLength: data.originalTitleLength,
+      state: data.state,
+      draft: data.isDraft,
+      headRefOid: data.headRefOid,
+      reviewDecision: data.reviewDecision ? data.reviewDecision : 'unknown',
+      checks: {
+        total: data.statusCheckRollup.totalCount,
+        observed: data.statusCheckRollup.items.length,
+        omitted: data.statusCheckRollup.omittedCount,
+        truncatedFieldCount: data.statusCheckRollup.truncatedFieldCount,
+        byStatus: checkSummary,
+      },
+      reviews: {
+        total: data.reviews.totalCount,
+        observed: data.reviews.items.length,
+        omitted: data.reviews.omittedCount,
+        truncatedFieldCount: data.reviews.truncatedFieldCount,
+        latestObserved: latestReview ? { state: latestReview.state, submittedAt: latestReview.submittedAt } : 'unknown',
+        latestObservedScope: 'retained reviews only; omitted reviews are excluded',
+      },
+    },
+  }
+}
+
+const summarizeExternal = (packet: JournalEvidencePacketV1): JournalDecisionViewV1['externalEvidence'] => [
+  ...packet.evidence.pullRequests.map(summarizePullRequest),
+  ...packet.evidence.tickets.map((result): JournalDecisionViewV1['externalEvidence'][number] => ({
+    source: result.source, route: result.route, key: result.key, observedAt: result.observedAt,
+    status: result.status, ...(result.reason ? { reason: result.reason } : {}),
+    observation: result.status === 'available' && result.data
+      ? {
+          summary: result.data.summary,
+          summaryTruncated: result.data.summaryTruncated,
+          originalSummaryLength: result.data.originalSummaryLength,
+          status: result.data.status,
+          updated: result.data.updated,
+        }
+      : 'unknown',
+  })),
+  ...packet.evidence.sessions.map((result): JournalDecisionViewV1['externalEvidence'][number] => ({
+    source: result.source, route: result.route, key: result.key, observedAt: result.observedAt,
+    status: result.status, ...(result.reason ? { reason: result.reason } : {}), observation: 'unknown',
+  })),
+  {
+    source: packet.evidence.slack.source,
+    route: packet.evidence.slack.route,
+    key: 'slack',
+    observedAt: packet.evidence.slack.observedAt,
+    status: packet.evidence.slack.status,
+    reason: packet.evidence.slack.reason,
+    observation: 'unknown',
+  },
+]
+
+export const toJournalDecisionView = (packet: JournalEvidencePacketV1, conflicts?: number): JournalDecisionViewV1 => {
+  const externalEvidence = summarizeExternal(packet)
+  const omittedGitTaskChanges = packet.git.diff.omittedTaskChanges ?? 0
+  return {
+    version: 1,
+    view: 'decision',
+    source: {
+      ...packet.source,
+      label: packet.selection.requestedDate
+        ? 'requested journal draft'
+        : packet.selection.fallbackReason === 'today-draft-missing' ? 'latest available draft (today draft missing)' : 'today draft',
+    },
+    selection: packet.selection,
+    observedAt: packet.observedAt,
+    tasks: packet.tasks.map((task) => ({
+      id: task.id,
+      section: task.section,
+      sectionTruncated: task.sectionTruncated,
+      originalSectionLength: task.originalSectionLength,
+      outcome: task.text,
+      outcomeTruncated: task.textTruncated,
+      originalOutcomeLength: task.originalTextLength,
+      ...(task.repo ? { repo: task.repo } : {}),
+      checkbox: task.completed ? 'checked' : 'unchecked',
+      status: task.completed ? 'complete' : 'open',
+      ...(task.context ? { context: task.context } : {}),
+      ...(task.nextAction ? { nextAction: task.nextAction } : {}),
+      ...(task.followUpOf ? { followUpOf: task.followUpOf } : {}),
+      activityDate: task.activityDate,
+      notes: task.progressUpdates.map((update) => ({
+        text: update.text,
+        ...(update.date ? { date: update.date } : {}),
+        dateSource: update.date ? 'explicit-note-date' as const : 'containing-journal-entry' as const,
+        truncated: update.truncated,
+        originalTextLength: update.originalTextLength,
+      })),
+      notesOmitted: task.progressOmitted,
+    })),
+    git: {
+      status: packet.git.status,
+      trackedChanges: packet.git.trackedChanges,
+      untrackedChanges: packet.git.untrackedChanges,
+      staged: packet.git.stagedChanges,
+      unstaged: packet.git.unstagedChanges,
+      conflicts: conflicts ?? null,
+      taskChanges: packet.git.taskChanges,
+      truncated: packet.git.diff.truncated,
+      ...(packet.git.diff.omittedBytes ? { omittedBytes: packet.git.diff.omittedBytes } : {}),
+      ...(omittedGitTaskChanges ? { omittedTaskChanges: omittedGitTaskChanges } : {}),
+    },
+    externalEvidence,
+    counts: {
+      tasks: packet.tasks.length,
+      taskTextTruncated: packet.tasks.filter((task) => task.textTruncated).length,
+      sectionTruncated: packet.tasks.filter((task) => task.sectionTruncated).length,
+      taskNotesTruncated: packet.tasks.reduce((count, task) => count + task.progressUpdates.filter((update) => update.truncated).length, 0),
+      omittedTaskNotes: packet.tasks.reduce((count, task) => count + task.progressOmitted, 0),
+      contextTruncated: packet.tasks.filter((task) => Boolean(task.context?.truncated)).length,
+      nextActionTruncated: packet.tasks.filter((task) => Boolean(task.nextAction?.truncated)).length,
+      nextActionContextTruncated: packet.tasks.filter((task) => Boolean(task.nextAction?.context?.truncated)).length,
+      gitTaskChanges: packet.git.taskChanges.length,
+      omittedGitTaskChanges,
+      externalEvidence: externalEvidence.length,
+      unavailableExternalEvidence: externalEvidence.filter((item) => item.status === 'unavailable').length,
+      skippedExternalEvidence: externalEvidence.filter((item) => item.status === 'skipped').length,
+    },
+  }
+}
+
+export const prepareJournalEvidenceCli = async (
+  args = process.argv.slice(2),
+  options: Omit<PrepareEvidenceOptions, 'args'> = {},
+): Promise<void> => {
   let parsed: PrepareArguments
   try { parsed = parsePrepareArguments(args) } catch (error) { throw error }
   if (parsed.help) {
-    console.log('Usage: journal:prepare [--date YYYY-MM-DD] [--offline] [--help]\nRead-only: emits a bounded JSON evidence packet; it does not write files.')
+    console.log('Usage: journal:prepare [--date YYYY-MM-DD] [--offline] [--view full|decision] [--help]\nRead-only: emits a bounded JSON evidence packet; it does not write files.')
     return
   }
-  const packet = await prepareJournalEvidence({ args })
-  console.log(JSON.stringify(packet, null, 2))
+  const { packet, gitConflicts } = await prepareJournalEvidenceDetailed({ ...options, args })
+  console.log(JSON.stringify(parsed.view === 'decision' ? toJournalDecisionView(packet, gitConflicts) : packet, null, 2))
 }
