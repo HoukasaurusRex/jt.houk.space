@@ -32,8 +32,13 @@
     "article-draft": "node --env-file=.env --experimental-strip-types src/article-draft.ts",
     "article-review": "node --env-file=.env --experimental-strip-types src/article-review.ts",
     "peer-feedback": "node --env-file=.env --experimental-strip-types src/peer-feedback.ts",
+    "images:generate": "node --experimental-strip-types src/image-optimizer.ts",
+    "test:images": "node --experimental-strip-types --test src/image-optimizer.test.ts",
     "prepare": "husky"
   },
+  "workspaces": [
+    "tools/werkbench"
+  ],
   "dependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
     "@giscus/vue": "^3.1.1",
@@ -67,6 +72,7 @@
     "prettier": "^3.8.1",
     "sass-embedded": "^1.98.0",
     "serve": "^14.2.6",
+    "sharp": "^0.35.5",
     "stylelint": "^17.4.0",
     "typescript-eslint": "^8.57.0",
     "vue": "^3.5.29",

@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "images": {
+    "/images/articles/making-a-bastion-host-dd6909db377aaa99-w1440.jpg": {
+      "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w1440.jpg",
+      "width": 1440,
+      "height": 1080,
+      "webp": [
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w480.webp",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w960.webp",
+          "width": 960,
+          "height": 720
+        },
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w1440.webp",
+          "width": 1440,
+          "height": 1080
+        }
+      ],
+      "fallback": [
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w480.jpg",
+          "width": 480,
+          "height": 360
+        },
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w960.jpg",
+          "width": 960,
+          "height": 720
+        },
+        {
+          "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-w1440.jpg",
+          "width": 1440,
+          "height": 1080
+        }
+      ],
+      "social": {
+        "src": "/images/articles/making-a-bastion-host-dd6909db377aaa99-social-e9349854ef403d60.jpg",
+        "width": 1200,
+        "height": 630,
+        "type": "image/jpeg"
+      },
+      "alt": "A stone fortress sits atop a rocky, wooded hill."
+    },
+    "/images/articles/ai-governance-manifesto-e54857bfd069718b-w1440.jpg": {
+      "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w1440.jpg",
+      "width": 1440,
+      "height": 1169,
+      "webp": [
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w480.webp",
+          "width": 480,
+          "height": 390
+        },
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w960.webp",
+          "width": 960,
+          "height": 779
+        },
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w1440.webp",
+          "width": 1440,
+          "height": 1169
+        }
+      ],
+      "fallback": [
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w480.jpg",
+          "width": 480,
+          "height": 390
+        },
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w960.jpg",
+          "width": 960,
+          "height": 779
+        },
+        {
+          "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-w1440.jpg",
+          "width": 1440,
+          "height": 1169
+        }
+      ],
+      "social": {
+        "src": "/images/articles/ai-governance-manifesto-e54857bfd069718b-social-dbd0f3d9a06e755c.jpg",
+        "width": 1200,
+        "height": 630,
+        "type": "image/jpeg"
+      },
+      "alt": "Blurred figures seen through glass in a meeting room."
+    }
+  }
+}

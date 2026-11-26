@@ -7,7 +7,8 @@ tags:
 summary: "A call to action for the engineers, designers, and product people building AI systems, the people in the room when it gets built."
 author: "JT Houk"
 location: "Montreal"
-image: "https://res.cloudinary.com/doyxsswbb/image/upload/w_1200,c_limit,f_auto,q_auto/v1772142953/Person_in_White_Shirt_Mirror_qe6ufg.jpg"
+image: "/images/articles/ai-governance-manifesto-e54857bfd069718b-w1440.jpg"
+image_alt: "Blurred figures seen through glass in a meeting room."
 
 ---
 

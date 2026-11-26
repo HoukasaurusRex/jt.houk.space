@@ -6,6 +6,18 @@
 
 Personal blog and portfolio for [JT Houk](https://jt.houk.space), built with [VuePress 2](https://v2.vuepress.vuejs.org/) and deployed on Netlify.
 
+## Werkbench (standalone MVP)
+
+[`tools/werkbench`](tools/werkbench/README.md) contains an independent, local-first
+CLI for ideas, projects, tasks, and daily Markdown journals. It uses a separately
+chosen data workspace, needs no AI or website, and does not migrate or replace
+the legacy journal/publication workflow below.
+
+This checkout's working records live in `werkbench/`, separate from site content
+and tool code. Bare `wb` commands discover that workspace from the repository
+root. Record task-related activity without changing task state with
+`wb journal note "Discussed the incident mechanisms" --task T-ID`.
+
 ## Tech Stack
 
 - **Framework**: VuePress 2 (rc.26 core, rc.124 ecosystem) with `@vuepress/theme-default`
@@ -36,6 +48,8 @@ yarn dev
 | --- | --- |
 | `yarn dev` | Start VuePress dev server |
 | `yarn build` | Build to `content/.vuepress/dist/` |
+| `yarn images:generate` | Generate versioned, self-hosted article images and their metadata manifest |
+| `yarn test:images` | Run focused image-processing tests |
 | `yarn lint` | Lint and auto-fix with ESLint |
 | `yarn lint:md` | Lint markdown files with markdownlint |
 | `yarn wrap:md` | Auto-wrap long markdown lines at 150 chars |
@@ -58,6 +72,68 @@ yarn dev
 Journal carries must match their source section by default. Use `--move-carries`
 with selected `--carry` IDs to explicitly place them in the requested section;
 repeat the flag for both preview and approved start so the approval hash matches.
+
+### Self-hosted article images
+
+Article image originals belong in `image-sources/`, outside the published site.
+The image generator produces WebP and JPEG variants (PNG for transparent images)
+under `content/.vuepress/public/images/articles/` and records their URLs and
+dimensions in `src/generated/article-images.json`. Commit the generated assets
+and manifest together with the article changes; `yarn build` serves those files
+without contacting an external image service.
+
+To add an image:
+
+1. Copy the original to `image-sources/IMAGE-SLUG/cover.jpg` (PNG, WebP, and AVIF
+   source extensions are also supported). Give each image a unique slug.
+2. Add an entry to the `images` array in `image-sources/manifest.json`:
+
+   ```json
+   {
+     "slug": "article-slug",
+     "source": "article-slug/cover.jpg",
+     "alt": "A concise, accurate description of the image"
+   }
+   ```
+
+3. Run `yarn images:generate` and find its canonical `src` in
+   `src/generated/article-images.json`.
+4. Set article frontmatter `image` to that URL and `image_alt` to the description.
+   Preview the article cards and social image before committing.
+
+The source manifest has top-level `version: 1`. Optional `socialPosition` changes
+the alignment within the padded social preview; its default is `centre`.
+
+Responsive variants are capped at 480, 960, and 1440 pixels wide, never enlarged
+beyond the original. Processing corrects orientation and removes embedded
+metadata. Filenames are versioned, so changing an original or processing settings
+does not reuse a cached image URL. Social previews are separate 1200 × 630 JPEGs
+with padding rather than an automatic crop.
+
+Recovered covers use absolute social-preview URLs in Open Graph and Twitter
+cards, with image dimensions, format, and editorial alt text where supported.
+
+Article listings and recommended reads use these variants automatically when
+frontmatter `image` matches a generated manifest entry. For an inline image, use
+the globally registered component with the canonical URL from that manifest:
+
+```vue
+<ArticleImage
+  src="/images/articles/GENERATED-FILENAME.jpg"
+  alt="Describe what this image contributes to the surrounding text"
+  sizes="(min-width: 780px) 740px, calc(100vw - 2rem)"
+/>
+```
+
+Use `alt=""` for decorative images. Inline images default to lazy loading; use
+`eager` for an important image visible on initial load. Plain Markdown image
+syntax still works, but does not select responsive variants. Cover images are
+not automatically inserted into article bodies.
+
+Alt text, attribution, and licensing remain editorial responsibilities. Check
+permission before copying third-party assets and keep original-image backups.
+Existing external image references remain unchanged until their originals are
+recovered and explicitly migrated.
 
 ### Journal workflow
 

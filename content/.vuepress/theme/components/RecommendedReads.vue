@@ -9,7 +9,11 @@
         class="rec-card"
       >
         <div v-if="article.info.image" class="rec-image">
-          <img :src="article.info.image" :alt="article.info.title" loading="lazy" />
+          <ArticleImage
+            :src="article.info.image"
+            alt=""
+            sizes="(max-width: 640px) calc(100vw - 3rem), 280px"
+          />
         </div>
         <div class="rec-body">
           <time class="rec-date">{{ formatDate(article.info.date) }}</time>
@@ -36,6 +40,7 @@
 <script setup lang="ts">
 import { useRecommendedArticles } from '../composables/useRecommendedArticles'
 import { formatDate } from '../utils/format'
+import ArticleImage from '../global-components/ArticleImage.vue'
 
 const recommended = useRecommendedArticles()
 </script>
@@ -107,7 +112,7 @@ const recommended = useRecommendedArticles()
   aspect-ratio: 16 / 10;
   overflow: hidden;
 
-  & img {
+  & :deep(img) {
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -115,7 +120,7 @@ const recommended = useRecommendedArticles()
   }
 }
 
-.rec-card:hover .rec-image img {
+.rec-card:hover .rec-image :deep(img) {
   transform: scale(1.04);
 }
 

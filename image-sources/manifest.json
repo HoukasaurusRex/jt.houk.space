@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "images": [
+    {
+      "slug": "making-a-bastion-host",
+      "source": "making-a-bastion-host/cover.jpg",
+      "alt": "A stone fortress sits atop a rocky, wooded hill."
+    },
+    {
+      "slug": "ai-governance-manifesto",
+      "source": "ai-governance-manifesto/cover.jpg",
+      "alt": "Blurred figures seen through glass in a meeting room."
+    }
+  ]
+}

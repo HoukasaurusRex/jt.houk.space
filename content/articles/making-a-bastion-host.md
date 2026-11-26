@@ -9,7 +9,8 @@ tags:
 summary: "Connecting to a database in a VPC might be a little daunting, but with a simple design borrowed from medieval architecture you can create a secure connection locally without sacrificing security."
 author: "JT Houk"
 location: "Beijing"
-image: "https://res.cloudinary.com/jthouk/image/upload/v1617104404/cliff_fort_bastion_17bcfc7190.jpg"
+image: "/images/articles/making-a-bastion-host-dd6909db377aaa99-w1440.jpg"
+image_alt: "A stone fortress sits atop a rocky, wooded hill."
 
 ---
 If we follow good security practices and deploy our database in a private subnet, direct database access is closed off from the wider internet.

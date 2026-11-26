@@ -7,6 +7,9 @@ import { blogPlugin } from '@vuepress/plugin-blog'
 import { seoPlugin } from '@vuepress/plugin-seo'
 import { searchPlugin } from '@vuepress/plugin-search'
 import tailwindcss from '@tailwindcss/vite'
+import articleImages from '../../src/generated/article-images.json' with { type: 'json' }
+
+const SITE_URL = 'https://jt.houk.space'
 
 const isProd = process.env.NODE_ENV === 'production'
 
@@ -85,6 +88,7 @@ export default defineUserConfig({
         tag: (frontmatter.tags as string[]) || [],
         excerpt: (frontmatter.summary as string) || '',
         image: (frontmatter.image as string) || '',
+        imageAlt: (frontmatter.image_alt as string) || '',
         location: (frontmatter.location as string) || '',
       }),
       // Only include published markdown files under articles/ or journal/
@@ -145,10 +149,29 @@ export default defineUserConfig({
 
     seoPlugin({
       hostname: 'https://jt.houk.space',
-      ogp: (ogp, page) => ({
-        ...ogp,
-        'og:image': (page.frontmatter.image as string) || ogp['og:image'],
-      }),
+      ogp: (ogp, page) => {
+        const image = page.frontmatter.image as string | undefined
+        const metadata = image ? articleImages.images[image as keyof typeof articleImages.images] : undefined
+        const imageUrl = metadata
+          ? new URL(metadata.social.src, SITE_URL).href
+          : image?.startsWith('/')
+            ? new URL(image, SITE_URL).href
+            : image
+
+        return {
+          ...ogp,
+          ...(imageUrl ? { 'og:image': imageUrl } : {}),
+          ...(metadata ? {
+            'og:image:width': String(metadata.social.width),
+            'og:image:height': String(metadata.social.height),
+            'og:image:type': metadata.social.type,
+            'og:image:alt': metadata.alt,
+            'twitter:card': 'summary_large_image',
+            'twitter:image': imageUrl,
+            'twitter:image:alt': metadata.alt,
+          } : {}),
+        } as typeof ogp
+      },
     }),
 
     searchPlugin({}),

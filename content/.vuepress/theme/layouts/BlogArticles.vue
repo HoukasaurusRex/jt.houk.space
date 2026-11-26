@@ -6,7 +6,13 @@
         <article v-if="articles.length" class="article-hero">
           <router-link :to="articles[0].path" class="hero-link">
             <div v-if="articles[0].info.image" class="hero-image">
-              <img :src="articles[0].info.image" :alt="articles[0].info.title" loading="eager" />
+              <ArticleImage
+                :src="articles[0].info.image"
+                alt=""
+                sizes="(min-width: 780px) 740px, calc(100vw - 2rem)"
+                eager
+                priority
+              />
               <div class="hero-image-overlay"></div>
             </div>
             <div class="hero-body">
@@ -30,7 +36,11 @@
             <div class="card-layout">
               <router-link v-if="article.info.image" :to="article.path" class="card-image-link">
                 <div class="card-image">
-                  <img :src="article.info.image" :alt="article.info.title" loading="lazy" />
+                  <ArticleImage
+                    :src="article.info.image"
+                    :fallback-alt="article.info.title"
+                    sizes="(min-width: 640px) 200px, calc(100vw - 2rem)"
+                  />
                 </div>
               </router-link>
               <div class="card-body">
@@ -63,6 +73,7 @@ import { useBlogType, useBlogCategory } from '@vuepress/plugin-blog/client'
 import { useRoute, usePageFrontmatter } from 'vuepress/client'
 import Layout from '@vuepress/theme-default/layouts/Layout.vue'
 import { formatDate, slugify } from '../utils/format'
+import ArticleImage from '../global-components/ArticleImage.vue'
 
 const route = useRoute()
 const frontmatter = usePageFrontmatter()
@@ -106,7 +117,7 @@ const articles = computed(() => {
   margin-bottom: 1.25rem;
   aspect-ratio: 21 / 9;
 
-  & img {
+  & :deep(img) {
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -114,7 +125,7 @@ const articles = computed(() => {
   }
 }
 
-.hero-link:hover .hero-image img {
+.hero-link:hover .hero-image :deep(img) {
   transform: scale(1.03);
 }
 
@@ -215,7 +226,7 @@ const articles = computed(() => {
   border-radius: 3px;
   aspect-ratio: 16 / 10;
 
-  & img {
+  & :deep(img) {
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -223,7 +234,7 @@ const articles = computed(() => {
   }
 }
 
-.card-image-link:hover .card-image img {
+.card-image-link:hover .card-image :deep(img) {
   transform: scale(1.04);
 }
 
